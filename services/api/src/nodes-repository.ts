@@ -1,4 +1,5 @@
 import { pool } from "./db";
+import { lockProjectGraph } from "./project-graph";
 
 export type NodeType =
   | "folder"
@@ -149,6 +150,7 @@ export async function createNode(
 
   try {
     await client.query("BEGIN");
+    await lockProjectGraph(client, input.projectId);
 
     const parentCheck = await client.query<{
       lifecycle_state: NodeLifecycleState;
@@ -256,6 +258,19 @@ export async function updateNode(
   try {
     await client.query("BEGIN");
 
+    const scopeResult = await client.query<{ project_id: string }>(
+      `SELECT project_id
+       FROM project_nodes
+       WHERE id = $1 AND user_id = $2`,
+      [input.nodeId, input.userId],
+    );
+
+    if (scopeResult.rowCount === 0) {
+      throw new Error("Node not found for this user.");
+    }
+
+    await lockProjectGraph(client, scopeResult.rows[0].project_id);
+
     const currentResult = await client.query<ProjectNode>(
       `SELECT *
        FROM project_nodes
@@ -269,6 +284,9 @@ export async function updateNode(
     }
 
     const current = currentResult.rows[0];
+    if (current.project_id !== scopeResult.rows[0].project_id) {
+      throw new Error("Node project scope changed concurrently.");
+    }
 
     if (current.version !== input.expectedVersion) {
       throw new Error(
@@ -385,6 +403,19 @@ export async function moveNode(
   try {
     await client.query("BEGIN");
 
+    const scopeResult = await client.query<{ project_id: string }>(
+      `SELECT project_id
+       FROM project_nodes
+       WHERE id = $1 AND user_id = $2`,
+      [input.nodeId, input.userId],
+    );
+
+    if (scopeResult.rowCount === 0) {
+      throw new Error("Node not found for this user.");
+    }
+
+    await lockProjectGraph(client, scopeResult.rows[0].project_id);
+
     const currentResult = await client.query<ProjectNode>(
       `SELECT *
        FROM project_nodes
@@ -398,6 +429,9 @@ export async function moveNode(
     }
 
     const current = currentResult.rows[0];
+    if (current.project_id !== scopeResult.rows[0].project_id) {
+      throw new Error("Node project scope changed concurrently.");
+    }
 
     if (current.parent_id === null) {
       throw new Error("Cannot move the project root node.");
@@ -501,6 +535,19 @@ export async function archiveNode(
   try {
     await client.query("BEGIN");
 
+    const scopeResult = await client.query<{ project_id: string }>(
+      `SELECT project_id
+       FROM project_nodes
+       WHERE id = $1 AND user_id = $2`,
+      [nodeId, userId],
+    );
+
+    if (scopeResult.rowCount === 0) {
+      throw new Error("Node not found for this user.");
+    }
+
+    await lockProjectGraph(client, scopeResult.rows[0].project_id);
+
     const currentResult = await client.query<ProjectNode>(
       `SELECT *
        FROM project_nodes
@@ -514,6 +561,9 @@ export async function archiveNode(
     }
 
     const current = currentResult.rows[0];
+    if (current.project_id !== scopeResult.rows[0].project_id) {
+      throw new Error("Node project scope changed concurrently.");
+    }
 
     if (current.parent_id === null) {
       throw new Error("Cannot archive the project root node.");

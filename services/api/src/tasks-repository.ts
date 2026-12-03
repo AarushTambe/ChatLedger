@@ -1,4 +1,6 @@
 import { pool } from "./db";
+import type { PoolClient } from "pg";
+import { lockProjectGraph } from "./project-graph";
 
 export type TaskStatus =
   | "Proposed"
@@ -80,6 +82,9 @@ export async function createTask(
 
   try {
     await client.query("BEGIN");
+    if (projectId) {
+      await lockProjectGraph(client, projectId);
+    }
 
     const result = await client.query<Task>(
       `INSERT INTO tasks (
@@ -302,6 +307,25 @@ export async function addTaskDependency(
   try {
     await client.query("BEGIN");
 
+    const initialTasks = await client.query<{
+      id: string;
+      project_id: string | null;
+    }>(
+      `SELECT id, project_id
+       FROM tasks
+       WHERE user_id = $1 AND id IN ($2, $3)`,
+      [userId, taskId, dependsOnTaskId],
+    );
+
+    if (initialTasks.rowCount !== 2) {
+      throw new Error("Both tasks must exist and belong to the current user.");
+    }
+
+    await lockProjectGraph(
+      client,
+      ...initialTasks.rows.map((row) => row.project_id),
+    );
+
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtext('task_dependencies'), hashtext($1))",
       [userId],
@@ -319,6 +343,10 @@ export async function addTaskDependency(
 
     if (tasksCheck.rowCount !== 2) {
       throw new Error("Both tasks must exist and belong to the current user.");
+    }
+    const lockedProjects = new Set(initialTasks.rows.map((row) => row.project_id));
+    if (tasksCheck.rows.some((row) => !lockedProjects.has(row.project_id))) {
+      throw new Error("Task project scope changed concurrently.");
     }
 
     const cycleCheck = await client.query<{ cycle: boolean }>(
@@ -414,6 +442,28 @@ export async function updateTaskStatus(
   expectedVersion: number,
   newStatus: TaskStatus,
 ): Promise<Task> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const task = await changeTaskStatus(client, userId, taskId, expectedVersion, newStatus);
+    await client.query("COMMIT");
+    return task;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function changeTaskStatus(
+  client: PoolClient,
+  userId: string,
+  taskId: string,
+  expectedVersion: number,
+  newStatus: TaskStatus,
+  scope?: { projectId: string; idempotencyKey: string },
+): Promise<Task> {
   if (!validStatuses.includes(newStatus)) {
     throw new Error("Invalid task status.");
   }
@@ -422,20 +472,35 @@ export async function updateTaskStatus(
     throw new Error("A valid expected task version is required.");
   }
 
-  const client = await pool.connect();
-
-  try {
-    await client.query("BEGIN");
+    let discoveredProjectId: string | null = scope?.projectId ?? null;
+    if (scope?.projectId) {
+      await lockProjectGraph(client, scope.projectId);
+    } else {
+      const scopeResult = await client.query<{ project_id: string | null }>(
+        `SELECT project_id
+         FROM tasks
+         WHERE id = $1 AND user_id = $2`,
+        [taskId, userId],
+      );
+      if (scopeResult.rowCount === 0) {
+        throw new Error("Task not found for this user.");
+      }
+      discoveredProjectId = scopeResult.rows[0].project_id;
+      if (discoveredProjectId) {
+        await lockProjectGraph(client, discoveredProjectId);
+      }
+    }
 
     const currentResult = await client.query<{
       status: TaskStatus;
       version: number;
+      project_id: string | null;
     }>(
-      `SELECT status, version
+      `SELECT status, version, project_id
        FROM tasks
-       WHERE id = $1 AND user_id = $2
+       WHERE id = $1 AND user_id = $2 AND ($3::uuid IS NULL OR project_id = $3)
        FOR UPDATE`,
-      [taskId, userId],
+      [taskId, userId, scope?.projectId ?? null],
     );
 
     if (currentResult.rowCount === 0) {
@@ -443,6 +508,9 @@ export async function updateTaskStatus(
     }
 
     const current = currentResult.rows[0];
+    if (!scope && current.project_id !== discoveredProjectId) {
+      throw new Error("Task project scope changed concurrently.");
+    }
 
     if (current.version !== expectedVersion) {
       throw new Error(
@@ -481,18 +549,12 @@ export async function updateTaskStatus(
           new_status: task.status,
           previous_version: current.version,
           new_version: task.version,
+          ...(scope ? { idempotency_key: scope.idempotencyKey, updated_at: task.updated_at.toISOString() } : {}),
         }),
       ],
     );
 
-    await client.query("COMMIT");
     return task;
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
 }
 
 export async function listTasks(

@@ -10,7 +10,8 @@
     "test:phase1": "tsx tests/test-phase1-hierarchy.ts",
     "test:phase2": "tsx tests/test-phase2-operations.ts",
     "test:all": " npm run test:projects && npm run test:tasks && npm run test:phase1 && npm run test:phase2",
-    "dev:api": "tsx services/api/src/dev.ts"
+    "dev:api": "tsx services/api/src/dev.ts",
+    "export:context": "tsx services/api/src/export-context-snapshot.ts"
   },
   "engines": {
     "node": ">=22 <25"

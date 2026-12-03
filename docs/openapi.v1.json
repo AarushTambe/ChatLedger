@@ -1,0 +1,214 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ChatLedger Framer Integration API",
+    "version": "1.0.0",
+    "description": "Local-first IPv4 loopback API for Framer integration with PostgreSQL canonical project intelligence."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:4000",
+      "description": "Direct IPv4 loopback local service (Host must match 127.0.0.1:<port>)"
+    }
+  ],
+  "security": [{ "bearerAuth": [] }],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "CHATLEDGER_LOCAL_TOKEN (43-128 characters matching ^[A-Za-z0-9_-]{43,128}$)"
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "code": { "type": "string" }
+        }
+      },
+      "Sha256Hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+      "Uuid": { "type": "string", "format": "uuid" },
+      "TaskStatus": {
+        "type": "string",
+        "enum": ["Proposed", "Open", "In Progress", "Blocked", "Done", "Cancelled"]
+      },
+      "TaskPriority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+      "NodeType": { "type": "string", "enum": ["folder", "subsystem", "file", "specification", "artifact"] },
+      "NodeLifecycleState": { "type": "string", "enum": ["planned", "present", "modified", "missing", "archived"] },
+      "RunEvidenceInput": {
+        "type": "object",
+        "required": ["runId", "mode", "outcome", "checkpointRevision", "artifactSha256"],
+        "properties": {
+          "runId": { "$ref": "#/components/schemas/Uuid" },
+          "mode": { "type": "string", "enum": ["fixture", "assisted-user-reported", "managed-local-verified"] },
+          "outcome": { "type": "string", "enum": ["completed", "failed", "cancelled"] },
+          "checkpointRevision": { "$ref": "#/components/schemas/Sha256Hex" },
+          "artifactSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "sourceSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "candidateSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "testSha256": { "$ref": "#/components/schemas/Sha256Hex" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/framer/v1/readiness": {
+      "get": {
+        "summary": "Check schema, migration, and local owner readiness",
+        "responses": {
+          "200": { "description": "Ready" },
+          "401": { "description": "Missing or invalid bearer token" },
+          "403": { "description": "Non-loopback Host or socket" },
+          "503": { "description": "MIGRATIONS_MISSING | SCHEMA_MISMATCH | OWNER_MISSING | UNAVAILABLE" }
+        }
+      }
+    },
+    "/framer/v1/capabilities": {
+      "get": {
+        "summary": "Machine-readable service capabilities, revision algorithm, and size/page limits",
+        "responses": { "200": { "description": "Capabilities manifest" } }
+      }
+    },
+    "/framer/v1/projects": {
+      "get": {
+        "summary": "List projects for configured owner",
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": { "200": { "description": "Paginated project list" } }
+      },
+      "post": {
+        "summary": "Create project and root node atomically (optional Idempotency-Key)",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" } }
+        ],
+        "responses": { "200": { "description": "Idempotent replay" }, "201": { "description": "Created" }, "409": { "description": "Duplicate name or idempotency conflict" } }
+      }
+    },
+    "/framer/v1/projects/{id}": {
+      "get": { "summary": "Get single project", "responses": { "200": { "description": "Project" }, "404": { "description": "Not found" } } },
+      "patch": { "summary": "Update project name or description under project_graph lock", "responses": { "200": { "description": "Updated project" }, "404": { "description": "Not found" }, "409": { "description": "Conflict" } } }
+    },
+    "/framer/v1/projects/{id}/tree": {
+      "get": {
+        "summary": "Read bounded project hierarchy tree (max 200 nodes)",
+        "parameters": [
+          { "name": "maxDepth", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 20, "default": 10 } },
+          { "name": "includeArchived", "in": "query", "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": { "200": { "description": "Bounded tree" } }
+      }
+    },
+    "/framer/v1/projects/{id}/nodes": {
+      "post": { "summary": "Create child node under active parent (defaults to root node)", "responses": { "201": { "description": "Node created" }, "409": { "description": "Duplicate sibling or archived parent" } } }
+    },
+    "/framer/v1/projects/{id}/nodes/{nodeId}": {
+      "get": { "summary": "Get node", "responses": { "200": { "description": "Node" }, "404": { "description": "Not found" } } },
+      "patch": { "summary": "Version-checked node update", "responses": { "200": { "description": "Updated node" }, "409": { "description": "Version or name conflict" } } }
+    },
+    "/framer/v1/projects/{id}/nodes/{nodeId}/children": {
+      "get": { "summary": "List direct children of node (max 100)", "responses": { "200": { "description": "Children" } } }
+    },
+    "/framer/v1/projects/{id}/nodes/{nodeId}/move": {
+      "post": { "summary": "Version-checked move with cycle protection", "responses": { "200": { "description": "Moved node" }, "409": { "description": "Cycle or version conflict" } } }
+    },
+    "/framer/v1/projects/{id}/nodes/{nodeId}/archive": {
+      "post": { "summary": "Version-checked archive", "responses": { "200": { "description": "Archived node" }, "409": { "description": "Version conflict or root node" } } }
+    },
+    "/framer/v1/projects/{id}/tasks": {
+      "get": { "summary": "List tasks in project (limit 1-50)", "responses": { "200": { "description": "Task list" } } },
+      "post": { "summary": "Create task or subtask (optional Idempotency-Key)", "responses": { "200": { "description": "Replay" }, "201": { "description": "Created" }, "409": { "description": "Scope or idempotency conflict" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}": {
+      "get": { "summary": "Get task, subtasks, dependencies, and linked logical nodes", "responses": { "200": { "description": "Task details" }, "404": { "description": "Not found" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/status": {
+      "patch": {
+        "summary": "Idempotent version-checked canonical task status transition",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" } }
+        ],
+        "responses": { "200": { "description": "Updated task" }, "409": { "description": "Version or idempotency conflict" } }
+      }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/dependencies": {
+      "post": { "summary": "Add cycle-checked task prerequisite", "responses": { "201": { "description": "Dependency added" }, "409": { "description": "Cycle or self-dependency" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/nodes": {
+      "post": { "summary": "Link task to project node", "responses": { "200": { "description": "Link saved" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/nodes/{nodeId}": {
+      "delete": { "summary": "Unlink task and node", "responses": { "200": { "description": "Unlinked" }, "404": { "description": "Not found" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/context": {
+      "get": { "summary": "Bounded (<=16 KiB UTF-8) task-scoped resumption context", "responses": { "200": { "description": "Task context" }, "404": { "description": "Not found" }, "413": { "description": "Context exceeds limit" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/run-evidence": {
+      "get": { "summary": "List up to 20 recent run-evidence receipts", "responses": { "200": { "description": "Evidence list" } } },
+      "post": {
+        "summary": "Atomically record run evidence against current full-v2 graph (for managed-local-verified) or replay exact runId",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RunEvidenceInput" } } } },
+        "responses": {
+          "200": { "description": "Committed receipt or exact replay" },
+          "404": { "description": "Task or checkpoint not found" },
+          "409": { "description": "STALE_GRAPH_CHECKPOINT or runId payload/mode conflict" },
+          "503": { "description": "Transient lock/statement timeout; retry with identical runId and payload" }
+        }
+      }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/milestones": {
+      "post": {
+        "summary": "Record idempotent durable milestone event without changing task status",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" } }
+        ],
+        "responses": { "200": { "description": "Replay" }, "201": { "description": "Recorded" }, "409": { "description": "Idempotency conflict" } }
+      }
+    },
+    "/framer/v1/projects/{id}/decisions": {
+      "get": { "summary": "List persisted decisions for project (optional taskId filter)", "responses": { "200": { "description": "Decision list" } } },
+      "post": { "summary": "Record architectural/product decision (optional Idempotency-Key)", "responses": { "200": { "description": "Replay" }, "201": { "description": "Created" } } }
+    },
+    "/framer/v1/projects/{id}/activity": {
+      "get": { "summary": "Keyset-paginated durable activity events (optional taskId, limit 1-50, cursor)", "responses": { "200": { "description": "Activity page" } } }
+    },
+    "/framer/v1/projects/{id}/context": {
+      "get": { "summary": "Bounded (<=16 KiB) project context snapshot", "responses": { "200": { "description": "Project context" } } }
+    },
+    "/framer/v1/projects/{id}/graph": {
+      "get": { "summary": "Bounded visualization graph (80/40/160) with authoritative full-v2 revision", "responses": { "200": { "description": "Project graph" } } }
+    },
+    "/framer/v1/projects/{id}/graph/path": {
+      "get": { "summary": "Shortest path between nodes in bounded graph", "responses": { "200": { "description": "Path trace" } } }
+    },
+    "/framer/v1/projects/{id}/checkpoints": {
+      "get": { "summary": "List recent 20 checkpoints", "responses": { "200": { "description": "Checkpoint list" } } },
+      "post": { "summary": "Capture locked full-v2 graph checkpoint", "responses": { "200": { "description": "Checkpoint created or existing" } } }
+    },
+    "/framer/v1/projects/{id}/checkpoints/{revision}": {
+      "get": { "summary": "Read stored checkpoint graph", "responses": { "200": { "description": "Stored graph" }, "404": { "description": "Not found" } } }
+    },
+    "/framer/v1/projects/{id}/repositories/{repositoryId}/observations": {
+      "get": { "summary": "List repository observations", "responses": { "200": { "description": "Observations" } } },
+      "post": { "summary": "Store bounded repository observation", "responses": { "200": { "description": "Receipt" } } }
+    },
+    "/framer/v1/projects/{id}/repositories/{repositoryId}/observations/{selectionId}": {
+      "get": { "summary": "Read specific repository observation", "responses": { "200": { "description": "Observation" } } }
+    },
+    "/framer/v1/projects/{id}/repositories/{repositoryId}/task-links": {
+      "get": { "summary": "Read task-repository links for selection", "responses": { "200": { "description": "Links" } } },
+      "post": { "summary": "Create explicit task-repository node link", "responses": { "200": { "description": "Link receipt" } } }
+    },
+    "/framer/v1/projects/{id}/repositories/{repositoryId}/reconciliation": {
+      "get": { "summary": "Read-only paginated comparison of logical project_nodes vs observed repository files", "responses": { "200": { "description": "Reconciliation report" } } }
+    },
+    "/framer/v1/control/projects": { "get": { "summary": "Control UI keyset-paginated projects", "responses": { "200": { "description": "Page" } } } },
+    "/framer/v1/control/projects/{projectId}/tasks": { "get": { "summary": "Control UI keyset-paginated tasks", "responses": { "200": { "description": "Page" } } } },
+    "/framer/v1/control/projects/{projectId}/tasks/{taskId}/runs": { "get": { "summary": "Control UI keyset-paginated run evidence", "responses": { "200": { "description": "Page" } } } },
+    "/framer/v1/control/projects/{projectId}/tasks/{taskId}/repositories/{repositoryId}/projection": { "get": { "summary": "Combined canonical + observed linked projection", "responses": { "200": { "description": "Projection" } } } }
+  }
+}

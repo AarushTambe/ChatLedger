@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Framer Control Center</title>
+  <link rel="stylesheet" href="/framer/control/ui.css">
+  <script src="/framer/control/ui.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><p class="brand">FRAMER</p><h1>Control center</h1></div>
+    <nav aria-label="Tools"><a id="graph" href="/framer/graph">Project graph</a></nav>
+  </header>
+  <main>
+    <section class="connection" aria-label="ChatLedger connection">
+      <form id="connect">
+        <label>Local access token<input id="token" type="password" required autocomplete="off"></label>
+        <button type="submit">Connect</button>
+        <button id="disconnect" type="button" disabled>Disconnect</button>
+      </form>
+      <p id="connection-status" role="status">Connect to load the configured owner's projects.</p>
+    </section>
+    <div class="panels">
+      <section aria-labelledby="projects-title">
+        <h2 id="projects-title">Projects</h2>
+        <p id="projects-status" role="status">Waiting for connection.</p>
+        <ul id="projects-list"></ul>
+        <button id="projects-more" type="button" hidden>More projects</button>
+      </section>
+      <section aria-labelledby="tasks-title">
+        <h2 id="tasks-title">Tasks</h2>
+        <p id="tasks-status" role="status">Select a project.</p>
+        <ul id="tasks-list"></ul>
+        <button id="tasks-more" type="button" hidden>More tasks</button>
+      </section>
+      <section aria-labelledby="runs-title">
+        <h2 id="runs-title">Run evidence</h2>
+        <p id="runs-status" role="status">Select a task.</p>
+        <ul id="runs-list"></ul>
+        <button id="runs-more" type="button" hidden>More runs</button>
+      </section>
+    </div>
+    <section class="execution" aria-labelledby="execution-title">
+      <h2 id="execution-title">Execution</h2>
+      <dl>
+        <dt>Managed coding agents</dt><dd>Unavailable</dd>
+        <dt>Provider budget</dt><dd>Unknown</dd>
+        <dt>Local fixture controls</dt><dd><code>worker-fixture serve-control</code> opens a separate local page for live status and cancellation. Published evidence shows terminal outcomes.</dd>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

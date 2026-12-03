@@ -3,7 +3,7 @@ import { pool } from "./db";
 
 let ownerIdPromise: Promise<string> | undefined;
 
-async function loadOwnerId(): Promise<string> {
+function localOwnerConfig(): { email: string; name: string } {
   const email = process.env.CHATLEDGER_OWNER_EMAIL;
   const name = process.env.CHATLEDGER_OWNER_NAME;
 
@@ -13,6 +13,20 @@ async function loadOwnerId(): Promise<string> {
     );
   }
 
+  return { email, name };
+}
+
+export async function findLocalOwnerId(): Promise<string | undefined> {
+  const { email } = localOwnerConfig();
+  const result = await pool.query<{ id: string }>(
+    "SELECT id FROM users WHERE email = $1",
+    [email],
+  );
+  return result.rows[0]?.id;
+}
+
+async function loadOwnerId(): Promise<string> {
+  const { email, name } = localOwnerConfig();
   const result = await pool.query<{ id: string }>(
     `INSERT INTO users (email, display_name)
      VALUES ($1, $2)
