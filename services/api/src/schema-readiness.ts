@@ -10,6 +10,9 @@ const requiredMigrations = [
   "007_task_repository_links",
   "008_task_run_evidence",
   "009_managed_task_run_evidence",
+  "010_review_context_freshness",
+  "011_conversation_intelligence",
+  "012_decision_lifecycle",
 ] as const;
 
 type FailureCode = "MIGRATIONS_MISSING" | "SCHEMA_MISMATCH" | "OWNER_MISSING" | "UNAVAILABLE";
@@ -54,7 +57,21 @@ const columns = {
   task_run_evidence: {
     user_id: "uuid", project_id: "uuid", task_id: "uuid", run_id: "uuid",
     mode: "text", outcome: "text", checkpoint_revision: "text", artifact_sha256: "text",
-    source_sha256: "text", candidate_sha256: "text", test_sha256: "text", created_at: "timestamptz",
+    source_sha256: "text", candidate_sha256: "text", test_sha256: "text",
+    review_context_revision: "text", review_context_algorithm: "text", created_at: "timestamptz",
+  },
+  conversations: {
+    id: "uuid", user_id: "uuid", title: "text", source: "text", external_ref: "text",
+    summary: "text", summary_origin: "text", content_excerpt: "text",
+    excerpt_sha256: "text", provenance: "text", updated_at: "timestamptz",
+  },
+  decisions: {
+    id: "uuid", user_id: "uuid", project_id: "uuid", task_id: "uuid",
+    title: "text", rationale: "text", details: "text",
+    status: "text", superseded_by_decision_id: "uuid", updated_at: "timestamptz",
+  },
+  decision_nodes: {
+    decision_id: "uuid", node_id: "uuid", project_id: "uuid", user_id: "uuid", created_at: "timestamptz",
   },
 };
 
@@ -67,6 +84,8 @@ const requiredKeys = JSON.stringify([
   { relation: "repository_graph_observations", names: ["user_id", "project_id", "repository_id", "selection_id"] },
   { relation: "task_repository_links", names: ["user_id", "project_id", "repository_id", "task_id", "selection_id", "node_id"] },
   { relation: "task_run_evidence", names: ["user_id", "project_id", "task_id", "run_id"] },
+  { relation: "decisions", names: ["id", "project_id", "user_id"] },
+  { relation: "decision_nodes", names: ["decision_id", "node_id"] },
 ]);
 
 const requiredDefaults = JSON.stringify([
@@ -77,6 +96,10 @@ const requiredDefaults = JSON.stringify([
   { relation: "project_graph_checkpoints", column: "created_at", expression: "now()" },
   { relation: "repository_graph_observations", column: "stored_at", expression: "now()" },
   { relation: "task_repository_links", column: "created_at", expression: "now()" },
+  { relation: "conversations", column: "summary_origin", expression: "'unknown'::text" },
+  { relation: "conversations", column: "provenance", expression: "'unknown'::text" },
+  { relation: "decisions", column: "status", expression: "'unknown'::text" },
+  { relation: "decision_nodes", column: "created_at", expression: "now()" },
 ]);
 
 const requiredChecks = JSON.stringify([
@@ -105,6 +128,21 @@ const requiredChecks = JSON.stringify([
     name: "task_run_evidence_managed_metadata_check",
     predicate: "(((mode = 'managed-local-verified'::text) AND (outcome = 'completed'::text) AND (source_sha256 IS NOT NULL) AND (source_sha256 ~ '^[0-9a-f]{64}$'::text) AND (candidate_sha256 IS NOT NULL) AND (candidate_sha256 ~ '^[0-9a-f]{64}$'::text) AND (test_sha256 IS NOT NULL) AND (test_sha256 ~ '^[0-9a-f]{64}$'::text)) OR ((mode <> 'managed-local-verified'::text) AND (source_sha256 IS NULL) AND (candidate_sha256 IS NULL) AND (test_sha256 IS NULL)))",
   },
+  {
+    relation: "task_run_evidence",
+    name: "task_run_evidence_review_context_check",
+    predicate: "(((review_context_revision IS NULL) AND (review_context_algorithm IS NULL)) OR ((review_context_revision IS NOT NULL) AND (review_context_revision ~ '^[0-9a-f]{64}$'::text) AND (review_context_algorithm = ANY (ARRAY['review-context:v1'::text, 'review-context:v2'::text]))))",
+  },
+  {
+    relation: "conversations",
+    name: "conversations_provenance_check",
+    predicate: "(provenance = ANY (ARRAY['unknown'::text, 'user-supplied'::text, 'framer-supplied'::text]))",
+  },
+  {
+    relation: "decisions",
+    name: "decisions_status_check",
+    predicate: "(status = ANY (ARRAY['unknown'::text, 'proposed'::text, 'accepted'::text, 'superseded'::text]))",
+  },
 ]);
 
 const requiredForeignKeys = JSON.stringify([
@@ -125,6 +163,18 @@ const requiredForeignKeys = JSON.stringify([
     target: "projects",
     localColumns: ["project_id", "user_id"],
     targetColumns: ["id", "user_id"],
+  },
+  {
+    relation: "decision_nodes",
+    target: "decisions",
+    localColumns: ["decision_id", "project_id", "user_id"],
+    targetColumns: ["id", "project_id", "user_id"],
+  },
+  {
+    relation: "decision_nodes",
+    target: "project_nodes",
+    localColumns: ["node_id", "project_id", "user_id"],
+    targetColumns: ["id", "project_id", "user_id"],
   },
 ]);
 
@@ -206,6 +256,12 @@ const schemaQuery = `
       WHERE indexrelid = pg_catalog.to_regclass('public.task_status_receipt_by_scope')
         AND indrelid = pg_catalog.to_regclass('public.activity_events')
         AND indisunique AND indisvalid AND indisready AND indpred IS NOT NULL AND indexprs IS NOT NULL
+    )
+    AND EXISTS (
+      SELECT 1 FROM pg_catalog.pg_index
+      WHERE indexrelid = pg_catalog.to_regclass('public.uq_conversations_owner_source_external_ref')
+        AND indrelid = pg_catalog.to_regclass('public.conversations')
+        AND indisunique AND indisvalid AND indisready AND indpred IS NOT NULL AND indexprs IS NULL
     )
     AND EXISTS (
       SELECT 1 FROM pg_catalog.pg_trigger

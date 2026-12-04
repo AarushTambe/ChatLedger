@@ -129,3 +129,7 @@ Existing `conversations` (`001_initial_schema.sql`) stores only `id, user_id, ti
 ## ADR-017: Architectural Decision Lifecycle & Supersession (Checkpoint 3)
 Status: Proposed (Pending Architect/Owner Approval — Migration 011)
 Existing `decisions` (`001_initial_schema.sql`) lacks `status` (`proposed | accepted | superseded`), `superseded_by_decision_id`, and `decision_nodes` links. Propose incremental migration adding lifecycle status, cycle/scope-guarded supersession, and `decision_nodes` so superseded rationale remains traceable while context retrieval prioritizes accepted decisions.
+
+## 001–012 integration decision
+
+The numbered SQL files and v1 OpenAPI contract supersede the proposed migration numbers above. Migration 010 adds atomic review-context freshness, 011 adds scoped conversations and provenance, and 012 adds decision lifecycle. Task-creation and conversation replay bind the original payload under the scoped idempotency contract. Conversation excerpts are untrusted and excluded from the authoritative review digest. Migration 013 is deferred. Local integration requires separate approval from owner migration, service cutover and publication.

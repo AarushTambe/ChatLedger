@@ -108,9 +108,9 @@ test("authorized repository observations persist bounded selections and transact
         await page.locator("#repository").fill(repo);
         await page.locator("#token").fill(token);
         await page.getByRole("button", { name: "Load project" }).click();
-        await page.getByText("Node table", { exact: true }).click();
+        await page.locator("details").filter({ has: page.locator("#rows") }).locator("summary").click();
         await page.locator("#rows").getByRole("button", {name: "sample.ts", exact: true}).click();
-        await page.locator("#inspector").filter({hasText: "Source: sample.ts"}).waitFor();
+        await page.locator("#inspector").filter({hasText: "Source path: sample.ts"}).waitFor();
         t.diagnostic("Browser loaded the latest published observation and inspected sample.ts.");
       } finally { await browser.close(); }
     }

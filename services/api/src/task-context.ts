@@ -1,5 +1,5 @@
 import { pool } from "./db";
-import { readProjectGraph } from "./project-graph";
+import { readProjectGraph, readReviewContextRevision, REVIEW_CONTEXT_ALGORITHM } from "./project-graph";
 
 const MAX_BYTES = 16 * 1024;
 
@@ -43,6 +43,9 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
     }
 
     const graph = await readProjectGraph(ownerId, projectId, client);
+    const reviewContextRevision = graph
+      ? await readReviewContextRevision(ownerId, projectId, taskId, client, graph.revision)
+      : undefined;
 
     const parentRes = row.parent_task_id
       ? await client.query<{ id: string; title: string; status: string; version: number }>(
@@ -107,13 +110,89 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         ORDER BY l.created_at DESC, l.id ASC LIMIT 11`,
       [ownerId, projectId, taskId],
     );
-    const decisionsRes = await client.query<{ id: string; title: string; rationale: string | null; details: string | null; task_id: string | null; updated_at: Date }>(
-      `SELECT id, left(title, 160) AS title, left(rationale, 200) AS rationale,
-              left(details, 200) AS details, task_id, updated_at
-         FROM decisions
-        WHERE user_id = $1 AND project_id = $2
-        ORDER BY updated_at DESC, id ASC LIMIT 11`,
-      [ownerId, projectId],
+    const decisionsRes = await client.query<{
+      id: string;
+      title: string;
+      rationale: string | null;
+      details: string | null;
+      task_id: string | null;
+      conversation_id: string | null;
+      status: string;
+      superseded_by_decision_id: string | null;
+      node_ids: string[] | null;
+      scope_kind: string;
+      updated_at: Date;
+    }>(
+      `SELECT d.id, left(d.title, 160) AS title, left(d.rationale, 200) AS rationale,
+              left(d.details, 200) AS details, d.task_id, d.conversation_id, d.status, d.superseded_by_decision_id,
+              COALESCE(
+                (SELECT array_agg(dn.node_id ORDER BY dn.node_id ASC)
+                 FROM decision_nodes dn
+                 WHERE dn.decision_id = d.id AND dn.user_id = $1 AND dn.project_id = $2),
+                ARRAY[]::uuid[]
+              ) AS node_ids,
+              CASE
+                WHEN d.task_id = $3 THEN 'task'
+                WHEN EXISTS (
+                  SELECT 1 FROM decision_nodes dn
+                  WHERE dn.decision_id = d.id AND dn.user_id = $1 AND dn.project_id = $2
+                ) THEN 'subsystem'
+                ELSE 'project'
+              END AS scope_kind,
+              d.updated_at
+         FROM decisions d
+        WHERE d.user_id = $1 AND d.project_id = $2
+          AND (
+            d.task_id = $3
+            OR (
+              d.task_id IS NULL
+              AND (
+                NOT EXISTS (
+                  SELECT 1 FROM decision_nodes dn
+                  WHERE dn.decision_id = d.id AND dn.user_id = $1 AND dn.project_id = $2
+                )
+                OR EXISTS (
+                  SELECT 1 FROM decision_nodes dn
+                  JOIN task_nodes tn ON tn.node_id = dn.node_id AND tn.user_id = $1 AND tn.task_id = $3
+                  WHERE dn.decision_id = d.id AND dn.user_id = $1 AND dn.project_id = $2
+                )
+              )
+            )
+          )
+        ORDER BY
+          CASE d.status WHEN 'accepted' THEN 0 WHEN 'proposed' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END ASC,
+          CASE WHEN d.task_id = $3 THEN 0 ELSE 1 END ASC,
+          d.updated_at DESC, d.id ASC
+        LIMIT 11`,
+      [ownerId, projectId, taskId],
+    );
+    const conversationsRes = await client.query<{
+      id: string;
+      title: string;
+      source: string;
+      external_ref: string | null;
+      summary: string | null;
+      summary_origin: string;
+      content_excerpt: string | null;
+      excerpt_sha256: string | null;
+      provenance: string;
+      link_scope: string;
+      updated_at: Date;
+    }>(
+      `SELECT c.id, left(c.title, 160) AS title, c.source, left(c.external_ref, 128) AS external_ref,
+              left(c.summary, 320) AS summary, c.summary_origin,
+              left(c.content_excerpt, 320) AS content_excerpt, c.excerpt_sha256, c.provenance,
+              CASE WHEN tc.task_id IS NOT NULL THEN 'task' ELSE 'project' END AS link_scope,
+              c.updated_at
+         FROM conversations c
+         JOIN projects_conversations pc
+           ON pc.conversation_id = c.id AND pc.user_id = c.user_id AND pc.project_id = $2
+         LEFT JOIN task_conversations tc
+           ON tc.conversation_id = c.id AND tc.task_id = $3
+        WHERE c.user_id = $1
+        ORDER BY CASE WHEN tc.task_id IS NOT NULL THEN 0 ELSE 1 END ASC, c.updated_at DESC, c.id ASC
+        LIMIT 6`,
+      [ownerId, projectId, taskId],
     );
     const evidenceRes = await client.query<{
       run_id: string;
@@ -124,10 +203,13 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
       source_sha256: string | null;
       candidate_sha256: string | null;
       test_sha256: string | null;
+      review_context_revision: string | null;
+      review_context_algorithm: string | null;
       created_at: Date;
     }>(
       `SELECT run_id, mode, outcome, checkpoint_revision, artifact_sha256,
-              source_sha256, candidate_sha256, test_sha256, created_at
+              source_sha256, candidate_sha256, test_sha256,
+              review_context_revision, review_context_algorithm, created_at
          FROM task_run_evidence
         WHERE user_id = $1 AND project_id = $2 AND task_id = $3
         ORDER BY created_at DESC, run_id ASC LIMIT 11`,
@@ -173,7 +255,14 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         name: projectNameClip.text,
         updatedAt: row.project_updated_at.toISOString(),
       },
-      graph: graph ? { revision: graph.revision, partial: graph.partial } : null,
+      graph: graph ? {
+        revision: graph.revision,
+        ...(reviewContextRevision ? {
+          reviewContextRevision,
+          reviewContextAlgorithm: REVIEW_CONTEXT_ALGORITHM,
+        } : {}),
+        partial: graph.partial,
+      } : null,
       task: {
         id: row.id,
         parentTaskId: row.parent_task_id,
@@ -216,7 +305,26 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         rationale: d.rationale,
         details: d.details,
         taskId: d.task_id,
+        conversationId: d.conversation_id,
+        status: d.status,
+        supersededByDecisionId: d.superseded_by_decision_id,
+        nodeIds: d.node_ids ?? [],
+        scope: d.scope_kind,
         updatedAt: d.updated_at.toISOString(),
+      })),
+      recentConversations: conversationsRes.rows.slice(0, 5).map((c) => ({
+        id: c.id,
+        title: c.title,
+        source: c.source,
+        externalRef: c.external_ref,
+        summary: c.summary,
+        summaryOrigin: c.summary_origin,
+        contentExcerpt: c.content_excerpt,
+        excerptSha256: c.excerpt_sha256,
+        provenance: c.provenance,
+        linkScope: c.link_scope,
+        trustLevel: "untrusted_data" as const,
+        updatedAt: c.updated_at.toISOString(),
       })),
       recentEvidence: evidenceRes.rows.slice(0, 10).map((e) => ({
         runId: e.run_id,
@@ -225,7 +333,15 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         checkpointRevision: e.checkpoint_revision,
         artifactSha256: e.artifact_sha256,
         ...(e.mode === "managed-local-verified"
-          ? { sourceSha256: e.source_sha256, candidateSha256: e.candidate_sha256, testSha256: e.test_sha256 }
+          ? {
+              sourceSha256: e.source_sha256,
+              candidateSha256: e.candidate_sha256,
+              testSha256: e.test_sha256,
+              ...(e.review_context_revision !== null ? {
+                reviewContextRevision: e.review_context_revision,
+                reviewContextAlgorithm: e.review_context_algorithm,
+              } : {}),
+            }
           : {}),
         createdAt: e.created_at.toISOString(),
       })),
@@ -243,12 +359,21 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         logicalNodesTruncated: nodesRes.rows.length > 10,
         repositoryLinksTruncated: repoLinksRes.rows.length > 10,
         decisionsTruncated: decisionsRes.rows.length > 10,
+        conversationsTruncated: conversationsRes.rows.length > 5,
         evidenceTruncated: evidenceRes.rows.length > 10,
         activityTruncated: activityRes.rows.length > 10,
       },
     };
 
     const fits = () => Buffer.byteLength(JSON.stringify(payload), "utf8") <= MAX_BYTES;
+    if (!fits() && payload.recentConversations.length > 0) {
+      payload.recentConversations = payload.recentConversations.map((c) => ({ ...c, contentExcerpt: null }));
+      payload.omissions.conversationsTruncated = true;
+    }
+    if (!fits() && payload.recentConversations.length > 0) {
+      payload.recentConversations = [];
+      payload.omissions.conversationsTruncated = true;
+    }
     if (!fits()) {
       payload.recentActivity = payload.recentActivity.slice(0, 3);
       payload.omissions.activityTruncated = true;

@@ -98,6 +98,9 @@ test("DEC04 task-scoped resumption context and repository reconciliation are sco
      VALUES ($1, $2, $3, $4, 'assisted-user-reported', 'failed', $5, $6, now() - interval '10 seconds')`,
     [owner.id, project.id, target.id, failedRunId, revision, "a".repeat(64)],
   );
+  const { readReviewContextRevision, REVIEW_CONTEXT_ALGORITHM } = await import("../services/api/src/project-graph");
+  const reviewContextRevision = await readReviewContextRevision(owner.id, project.id, target.id, undefined, revision);
+  assert.ok(reviewContextRevision);
   const postManaged = await fetch(`${origin}/framer/v1/projects/${project.id}/tasks/${target.id}/run-evidence`, {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
@@ -110,6 +113,8 @@ test("DEC04 task-scoped resumption context and repository reconciliation are sco
       sourceSha256: "c".repeat(64),
       candidateSha256: "d".repeat(64),
       testSha256: "e".repeat(64),
+      reviewContextRevision,
+      reviewContextAlgorithm: REVIEW_CONTEXT_ALGORITHM,
     }),
   });
   assert.equal(postManaged.status, 200);
@@ -194,7 +199,13 @@ test("DEC04 task-scoped resumption context and repository reconciliation are sco
   assert.equal(allItems.find((i: { relativePath: string }) => i.relativePath === "src/dup.ts")?.status, "ambiguous");
   assert.equal(plannedMissing.id !== undefined, true);
 
-  // Gate D: Verify service restart retains state and serves identical context/evidence.
+  // Gate D & Checkpoint E: Service restart retains state, measures latency/size, and proves explicit omissions across >10 decisions/activity.
+  await pool.query(
+    `INSERT INTO decisions (user_id, project_id, title, rationale, details)
+     SELECT $1, $2, 'Extra ADR ' || g, 'Continuity rationale ' || g, repeat('d', 400)
+     FROM generate_series(1, 12) g`,
+    [owner.id, project.id],
+  );
   await new Promise<void>((resolve) => server.close(() => resolve()));
   const restarted = app.listen(0, "127.0.0.1");
   t.after(() => new Promise<void>((resolve) => restarted.close(() => resolve())));
@@ -202,9 +213,18 @@ test("DEC04 task-scoped resumption context and repository reconciliation are sco
   const restartedAddr = restarted.address();
   assert.ok(restartedAddr && typeof restartedAddr !== "string");
   const restartedOrigin = "http://127.0.0.1:" + restartedAddr.port;
+  const tStart = performance.now();
   const retainedCtx = await fetch(`${restartedOrigin}/framer/v1/projects/${project.id}/tasks/${target.id}/context`, { headers });
+  const resumeLatencyMs = performance.now() - tStart;
   assert.equal(retainedCtx.status, 200);
-  const retainedJson = await retainedCtx.json();
+  const retainedRaw = await retainedCtx.text();
+  const retainedBytes = Buffer.byteLength(retainedRaw, "utf8");
+  assert.ok(retainedBytes <= 16 * 1024, `Resumed context size ${retainedBytes} exceeded 16 KiB`);
+  const retainedJson = JSON.parse(retainedRaw);
+  assert.equal(retainedJson.provenance, "canonical");
   assert.equal(retainedJson.recentEvidence.length, 2);
   assert.equal(retainedJson.task.status, "Open");
+  assert.equal(retainedJson.omissions.decisionsTruncated, true);
+  assert.match(retainedJson.graph?.reviewContextRevision ?? "", /^[a-f0-9]{64}$/);
+  t.diagnostic(`Checkpoint E resumed context: ${retainedBytes} bytes in ${resumeLatencyMs.toFixed(1)}ms`);
 });

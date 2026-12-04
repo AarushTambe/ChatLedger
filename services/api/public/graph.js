@@ -21,6 +21,8 @@ let pan2dGesture;
 let loadController;
 let detailController;
 let pollDetailController;
+let treeController;
+let searchController;
 let yaw = 0.35;
 let pitch = 0.2;
 let zoom = 1;
@@ -30,9 +32,14 @@ let gesture;
 let activeSession;
 let pollTimer;
 let activityInFlight = false;
+let pendingManualRefresh = false;
 let seenActivityIds = new Set();
 let activityItems = [];
 let lastDecisionsJson = "";
+let lastConversationsJson = "";
+let decisionsPagination = { hasMore: false, nextOffset: null };
+let conversationsPagination = { hasMore: false, nextOffset: null };
+let searchPagination = { query: "", nextOffset: null, totalMatches: 0, items: [] };
 
 function svgEl(tag, attrs = {}) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -416,6 +423,32 @@ function updateBreadcrumb(id) {
   });
 }
 
+function navigateToGraphEntity(targetId) {
+  if (!graph || !targetId) return false;
+  if (!labels.has(targetId)) return false;
+  let cur = targetId;
+  const seen = new Set();
+  while (layout2d.parentMap.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    cur = layout2d.parentMap.get(cur);
+    collapsedIds.delete(cur);
+  }
+  select(targetId);
+  return true;
+}
+
+function appendNavButton(container, label, targetId, fallbackTaskId) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "nav-chip";
+  btn.textContent = label;
+  btn.addEventListener("click", () => {
+    if (targetId && navigateToGraphEntity(targetId)) return;
+    if (fallbackTaskId) void loadTaskDetails(fallbackTaskId);
+  });
+  container.append(btn);
+}
+
 function showTaskContext(ctx) {
   const panel = element("task-context-panel");
   const list = element("task-context-details");
@@ -427,26 +460,58 @@ function showTaskContext(ctx) {
   }
   element("task-context-status").textContent =
     `Canonical status: ${ctx.task.status} (v${ctx.task.version}) · Priority: ${ctx.task.priority}` +
-    (ctx.omissions?.textTruncated ? " · truncated" : "");
+    (ctx.graph?.reviewContextRevision ? ` · review ${ctx.graph.reviewContextRevision.slice(0, 12)}` : "") +
+    (ctx.omissions?.textTruncated ? " · text truncated" : "");
   const rows = [];
-  if (ctx.task.acceptanceCriteria) rows.push(`Acceptance criteria: ${ctx.task.acceptanceCriteria}`);
+  if (ctx.task.acceptanceCriteria) rows.push({ text: `Acceptance criteria: ${ctx.task.acceptanceCriteria}` });
   if (Array.isArray(ctx.blockers) && ctx.blockers.length) {
-    rows.push(`Blockers: ${ctx.blockers.map((b) => b.message).join("; ")}`);
+    rows.push({ text: `Blockers: ${ctx.blockers.map((b) => b.message).join("; ")}` });
   } else {
-    rows.push("Blockers: None recorded");
+    rows.push({ text: "Blockers: None recorded" });
+  }
+  if (ctx.parentTask) {
+    rows.push({
+      text: `Parent task: ${ctx.parentTask.title} [${ctx.parentTask.status}]`,
+      links: [{ label: `Open parent: ${ctx.parentTask.title}`, targetId: `task:${ctx.parentTask.id}`, taskId: ctx.parentTask.id }],
+    });
+  }
+  if (Array.isArray(ctx.subtasks) && ctx.subtasks.length) {
+    rows.push({
+      text: `Subtasks (${ctx.subtasks.length}): ${ctx.subtasks.map((s) => `${s.title} [${s.status}]`).join(", ")}`,
+      links: ctx.subtasks.map((s) => ({ label: `Jump: ${s.title}`, targetId: `task:${s.id}`, taskId: s.id })),
+    });
   }
   if (Array.isArray(ctx.dependencies?.prerequisites) && ctx.dependencies.prerequisites.length) {
-    rows.push(`Prerequisites: ${ctx.dependencies.prerequisites.map((p) => `${p.title} [${p.status}]`).join(", ")}`);
+    rows.push({
+      text: `Prerequisites: ${ctx.dependencies.prerequisites.map((p) => `${p.title} [${p.status}]`).join(", ")}`,
+      links: ctx.dependencies.prerequisites.map((p) => ({ label: `Prereq: ${p.title}`, targetId: `task:${p.id}`, taskId: p.id })),
+    });
   }
   if (Array.isArray(ctx.logicalNodes) && ctx.logicalNodes.length) {
-    rows.push(`Logical nodes (declared): ${ctx.logicalNodes.map((n) => `${n.relativePath ?? n.name} (${n.lifecycleState})`).join(", ")}`);
+    rows.push({
+      text: `Logical nodes (declared): ${ctx.logicalNodes.map((n) => `${n.relativePath ?? n.name} (${n.nodeType}/${n.lifecycleState})`).join(", ")}`,
+      links: ctx.logicalNodes.map((n) => ({ label: `${n.nodeType}: ${n.name}`, targetId: `node:${n.id}` })),
+    });
   }
   if (Array.isArray(ctx.repositoryLinks) && ctx.repositoryLinks.length) {
-    rows.push(`Repository links (observed): ${ctx.repositoryLinks.map((l) => `${l.nodeId} @ ${l.sourceRevision.slice(0, 12)}`).join(", ")}`);
+    rows.push({
+      text: `Repository links (observed): ${ctx.repositoryLinks.map((l) => `${l.nodeId} @ ${l.sourceRevision.slice(0, 12)}`).join(", ")}`,
+    });
   }
-  for (const text of rows) {
+  const omittedSections = Object.entries(ctx.omissions ?? {})
+    .filter(([, flagged]) => Boolean(flagged))
+    .map(([name]) => name);
+  if (omittedSections.length) {
+    rows.push({ text: `Bounded omissions: ${omittedSections.join(", ")}` });
+  }
+  for (const entry of rows) {
     const li = document.createElement("li");
-    li.textContent = text;
+    const span = document.createElement("span");
+    span.textContent = entry.text;
+    li.append(span);
+    if (Array.isArray(entry.links)) {
+      for (const link of entry.links) appendNavButton(li, link.label, link.targetId, link.taskId);
+    }
     list.append(li);
   }
 }
@@ -530,22 +595,52 @@ function select(id, loadDetails = true) {
     source?.updatedAt && `Updated: ${source.updatedAt}`,
     `Revision: ${node.projectionRevision ?? graph.revision}`,
   ].filter(Boolean);
+  const navLinks = [];
   for (const edge of visibleEdges()) {
     if (edge.from === id || edge.to === id) {
+      const otherId = edge.from === id ? edge.to : edge.from;
       const fromLabel = labels.get(edge.from)?.label ?? edge.from;
       const toLabel = labels.get(edge.to)?.label ?? edge.to;
       rows.push(`${fromLabel} → ${edge.relation} → ${toLabel} (${edge.provenance})`);
+      if (labels.has(otherId)) {
+        navLinks.push({ label: `Go to ${labels.get(otherId)?.label ?? otherId}`, targetId: otherId });
+      }
       if (edge.pinned) rows.push(`Link source: ${edge.source.id} · pinned ${edge.pinned.sourceRevision}`);
     }
   }
-  const relatedDecisions = loadedDecisions.filter((d) => source?.table === "tasks" && d.taskId === source.id);
+  const relatedDecisions = loadedDecisions.filter((d) =>
+    (source?.table === "tasks" && (d.taskId === source.id || d.taskId === null)) ||
+    (source?.table === "project_nodes" && Array.isArray(d.nodeIds) && d.nodeIds.includes(source.id)));
   for (const dec of relatedDecisions) {
-    rows.push(`Decision: ${dec.title}${dec.rationale ? " (" + dec.rationale + ")" : ""}`);
+    const scopeTag = dec.taskId ? "task" : (dec.nodeIds?.length ? "subsystem" : "project");
+    const statusTag = dec.status ?? "unknown";
+    const supTag = dec.supersededByDecisionId ? ` -> superseded by ${dec.supersededByDecisionId.slice(0, 8)}` : "";
+    const convTag = dec.conversationId ? ` · conv ${dec.conversationId.slice(0, 8)}` : "";
+    rows.push(`Decision [${statusTag}, ${scopeTag}${supTag}]: ${dec.title}${dec.rationale ? " (" + dec.rationale + ")" : ""}${convTag}`);
+    if (dec.taskId && `task:${dec.taskId}` !== id) {
+      navLinks.push({ label: `Decision task`, targetId: `task:${dec.taskId}`, taskId: dec.taskId });
+    }
+    for (const nid of dec.nodeIds ?? []) {
+      if (`node:${nid}` !== id && labels.has(`node:${nid}`)) {
+        navLinks.push({ label: `Subsystem: ${labels.get(`node:${nid}`)?.label ?? nid.slice(0, 8)}`, targetId: `node:${nid}` });
+      }
+    }
   }
   for (const value of rows) {
     const line = document.createElement("p");
     line.textContent = value;
     inspector.append(line);
+  }
+  if (navLinks.length) {
+    const navWrap = document.createElement("div");
+    const seenNav = new Set();
+    for (const link of navLinks) {
+      const k = `${link.targetId ?? ""}|${link.label}`;
+      if (seenNav.has(k)) continue;
+      seenNav.add(k);
+      appendNavButton(navWrap, link.label, link.targetId, link.taskId);
+    }
+    inspector.append(navWrap);
   }
   if (node.kind === "task" && source?.table === "tasks") {
     const choose = document.createElement("button");
@@ -559,12 +654,17 @@ function select(id, loadDetails = true) {
   drawActiveView();
 }
 
-function showDecisions(items) {
+function showDecisions(items, pageMeta = null, append = false) {
   const next = Array.isArray(items) ? items : [];
-  const nextJson = JSON.stringify(next);
+  const combined = append ? [...loadedDecisions, ...next.filter((d) => !loadedDecisions.some((e) => e.id === d.id))] : next;
+  if (pageMeta) {
+    decisionsPagination = { hasMore: Boolean(pageMeta.hasMore), nextOffset: pageMeta.nextOffset ?? null };
+  }
+  element("decisions-more").hidden = !decisionsPagination.hasMore;
+  const nextJson = JSON.stringify(combined);
   if (nextJson === lastDecisionsJson && !element("decisions-panel").hidden) return;
   lastDecisionsJson = nextJson;
-  loadedDecisions = next;
+  loadedDecisions = combined;
   const panel = element("decisions-panel");
   const list = element("decisions-list");
   list.replaceChildren();
@@ -573,10 +673,62 @@ function showDecisions(items) {
     element("decisions-status").textContent = "No persisted decisions for this project.";
     return;
   }
-  element("decisions-status").textContent = `${loadedDecisions.length} persisted`;
+  element("decisions-status").textContent = `${loadedDecisions.length} persisted${decisionsPagination.hasMore ? " (more available)" : ""}`;
   for (const decision of loadedDecisions) {
     const row = document.createElement("li");
-    row.textContent = `${decision.title}${decision.rationale ? " · Rationale: " + decision.rationale : ""}${decision.details ? " · " + decision.details : ""} (${decision.updatedAt})`;
+    const st = decision.status ?? "unknown";
+    const sup = decision.supersededByDecisionId ? ` -> superseded by ${decision.supersededByDecisionId.slice(0, 8)}` : "";
+    const nodesNote = decision.nodeIds?.length ? ` · ${decision.nodeIds.length} subsystem(s)` : "";
+    const convNote = decision.conversationId ? ` · conv ${decision.conversationId.slice(0, 8)}` : "";
+    const txt = document.createElement("span");
+    txt.textContent = `[${st}${sup}] ${decision.title}${decision.rationale ? " · Rationale: " + decision.rationale : ""}${decision.details ? " · " + decision.details : ""}${nodesNote}${convNote} (${decision.updatedAt})`;
+    row.append(txt);
+    if (decision.taskId) appendNavButton(row, "Task", `task:${decision.taskId}`, decision.taskId);
+    for (const nid of decision.nodeIds ?? []) {
+      if (labels.has(`node:${nid}`)) appendNavButton(row, labels.get(`node:${nid}`)?.label ?? "Node", `node:${nid}`);
+    }
+    list.append(row);
+  }
+}
+
+let loadedConversations = [];
+function showConversations(items, pageMeta = null, append = false) {
+  const next = Array.isArray(items) ? items : [];
+  const combined = append ? [...loadedConversations, ...next.filter((c) => !loadedConversations.some((e) => e.id === c.id))] : next;
+  if (pageMeta) {
+    conversationsPagination = { hasMore: Boolean(pageMeta.hasMore), nextOffset: pageMeta.nextOffset ?? null };
+  }
+  element("conversations-more").hidden = !conversationsPagination.hasMore;
+  const nextJson = JSON.stringify(combined);
+  if (nextJson === lastConversationsJson && !element("conversations-panel").hidden) return;
+  lastConversationsJson = nextJson;
+  loadedConversations = combined;
+  const panel = element("conversations-panel");
+  const list = element("conversations-list");
+  list.replaceChildren();
+  panel.hidden = false;
+  if (!combined.length) {
+    element("conversations-status").textContent = "No linked conversation references for this project.";
+    return;
+  }
+  element("conversations-status").textContent = `${combined.length} untrusted conversation reference(s)${conversationsPagination.hasMore ? " (more available)" : ""}`;
+  for (const conv of combined) {
+    const row = document.createElement("li");
+    const summaryText = conv.summary ? ` · Summary (${conv.summaryOrigin}): ${conv.summary}` : "";
+    const digestText = conv.excerptSha256 ? ` · excerpt sha256 ${conv.excerptSha256.slice(0, 12)}` : "";
+    const crossLinks = [
+      conv.linkedTaskIds?.length ? `${conv.linkedTaskIds.length} task(s)` : "",
+      conv.linkedDecisionIds?.length ? `${conv.linkedDecisionIds.length} decision(s)` : "",
+      conv.linkedNodeIds?.length ? `${conv.linkedNodeIds.length} node(s)` : "",
+    ].filter(Boolean).join(", ");
+    const linkText = crossLinks ? ` · links: ${crossLinks}` : "";
+    const txt = document.createElement("span");
+    txt.textContent = `[Untrusted Data · ${conv.provenance} · ${conv.source}] ${conv.title}${summaryText}${digestText}${linkText} (${conv.updatedAt})`;
+    row.append(txt);
+    for (const tid of conv.linkedTaskIds ?? []) appendNavButton(row, `Task ${tid.slice(0, 8)}`, `task:${tid}`, tid);
+    for (const nid of conv.linkedNodeIds ?? []) {
+      if (labels.has(`node:${nid}`)) appendNavButton(row, labels.get(`node:${nid}`)?.label ?? `Node ${nid.slice(0, 8)}`, `node:${nid}`);
+    }
     list.append(row);
   }
 }
@@ -660,7 +812,11 @@ function applyGraphUpdatePreservingView(next) {
 }
 
 async function refreshActivity(fromTimer = false) {
-  if (!activeSession || activityInFlight) return;
+  if (!activeSession) return;
+  if (activityInFlight) {
+    if (!fromTimer) pendingManualRefresh = true;
+    return;
+  }
   if (fromTimer && !element("activity-poll").checked) return;
   activityInFlight = true;
   const sessionSnapshot = activeSession;
@@ -680,19 +836,28 @@ async function refreshActivity(fromTimer = false) {
     if (activeSession !== sessionSnapshot || (fromTimer && !element("activity-poll").checked)) return;
 
     const hadPrior = activityItems.length > 0;
-    const allNew = Array.isArray(activityData.items) && activityData.items.length > 0 &&
-      activityData.items.every((item) => item?.id && !seenActivityIds.has(item.id));
-    mergeActivityItems(activityData.items);
-
-    // Bridge one cursor gap page if all 15 returned events were unseen since previous poll.
-    if (hadPrior && allNew && activityData.nextCursor) {
-      const gapRes = await fetch(`${baseUrl}/activity?limit=15&cursor=${encodeURIComponent(activityData.nextCursor)}`, {
+    let page = activityData;
+    let bridgePages = 0;
+    const maxBridgePages = 4;
+    let boundedGapOmission = false;
+    while (true) {
+      const pageItems = Array.isArray(page.items) ? page.items : [];
+      const hitSeen = pageItems.some((item) => item?.id && seenActivityIds.has(item.id));
+      mergeActivityItems(pageItems);
+      if (!hadPrior || hitSeen || !page.nextCursor || pageItems.length === 0) break;
+      if (bridgePages >= maxBridgePages) {
+        boundedGapOmission = true;
+        break;
+      }
+      bridgePages += 1;
+      const gapRes = await fetch(`${baseUrl}/activity?limit=15&cursor=${encodeURIComponent(page.nextCursor)}`, {
         headers: authHeaders, cache: "no-store", redirect: "error", signal: pollSignal,
       });
-      if (gapRes.ok && activeSession === sessionSnapshot && (!fromTimer || element("activity-poll").checked)) {
-        const gapData = await gapRes.json();
-        mergeActivityItems(gapData.items);
-      }
+      if (!gapRes.ok || activeSession !== sessionSnapshot || (fromTimer && !element("activity-poll").checked)) break;
+      page = await gapRes.json();
+    }
+    if (boundedGapOmission) {
+      element("activity-status").textContent = "Bounded omission: backlog exceeded 60 new events; showing newest 50.";
     }
 
     // Refresh canonical graph (when not viewing a saved checkpoint or repository observation) + decisions + selected task.
@@ -714,7 +879,14 @@ async function refreshActivity(fromTimer = false) {
           if (!r.ok) return;
           const decData = await r.json();
           if (activeSession !== sessionSnapshot || (fromTimer && !element("activity-poll").checked)) return;
-          showDecisions(decData.items);
+          showDecisions(decData.items, decData, false);
+        }),
+      fetch(`${baseUrl}/conversations?limit=15`, { headers: authHeaders, cache: "no-store", redirect: "error", signal: pollSignal })
+        .then(async (r) => {
+          if (!r.ok) return;
+          const convData = await r.json();
+          if (activeSession !== sessionSnapshot || (fromTimer && !element("activity-poll").checked)) return;
+          showConversations(convData.items, convData, false);
         }),
     );
 
@@ -749,6 +921,10 @@ async function refreshActivity(fromTimer = false) {
     }
   } finally {
     activityInFlight = false;
+    if (pendingManualRefresh && activeSession) {
+      pendingManualRefresh = false;
+      void refreshActivity(false);
+    }
   }
 }
 
@@ -886,25 +1062,45 @@ element("load-projects").addEventListener("click", () => {
   void populateProjectsList(token);
 });
 
-element("load-full-tree").addEventListener("click", async () => {
+async function loadFullHierarchy(includeArchived = Boolean(element("include-archived")?.checked)) {
   if (!activeSession || !graph) return;
+  const sessionSnapshot = activeSession;
+  treeController?.abort();
+  treeController = new AbortController();
+  const current = treeController;
   try {
-    const authHeaders = { Authorization: `Bearer ${activeSession.token}` };
-    const [treeRes, tasksRes] = await Promise.all([
-      fetch(`/framer/v1/projects/${encodeURIComponent(activeSession.project)}/tree?maxDepth=20`, { headers: authHeaders, cache: "no-store" }),
-      fetch(`/framer/v1/projects/${encodeURIComponent(activeSession.project)}/tasks?limit=50`, { headers: authHeaders, cache: "no-store" }),
-    ]);
-    if (!treeRes.ok || !tasksRes.ok) throw new Error("Failed to load full tree.");
+    const authHeaders = { Authorization: `Bearer ${sessionSnapshot.token}` };
+    const base = `/framer/v1/projects/${encodeURIComponent(sessionSnapshot.project)}`;
+    const treeRes = await fetch(`${base}/tree?maxDepth=20&includeArchived=${includeArchived ? "true" : "false"}`, {
+      headers: authHeaders, cache: "no-store", signal: current.signal,
+    });
+    if (!treeRes.ok) throw new Error("Failed to load full tree.");
     const treeData = await treeRes.json();
-    const tasksData = await tasksRes.json();
-    const rootId = `project:${activeSession.project}`;
+
+    const allTasks = [];
+    let nextOffset = 0;
+    let hasMoreTasks = false;
+    for (let page = 0; page < 4; page++) {
+      const tRes = await fetch(`${base}/tasks?limit=50&offset=${nextOffset}`, {
+        headers: authHeaders, cache: "no-store", signal: current.signal,
+      });
+      if (!tRes.ok) throw new Error("Failed to load project tasks.");
+      const tData = await tRes.json();
+      allTasks.push(...(tData.items ?? []));
+      hasMoreTasks = Boolean(tData.hasMore);
+      if (!hasMoreTasks || tData.nextOffset === null || tData.nextOffset === undefined) break;
+      nextOffset = tData.nextOffset;
+    }
+    if (activeSession !== sessionSnapshot || treeController !== current) return;
+
+    const rootId = `project:${sessionSnapshot.project}`;
     const nodes = [
       labels.get(rootId) ?? { id: rootId, kind: "project", label: "Project" },
       ...(treeData.nodes ?? []).map((n) => ({
         id: `node:${n.id}`, kind: n.nodeType, label: n.name, status: n.lifecycleState,
         source: { table: "project_nodes", id: n.id, path: n.relativePath, version: n.version, updatedAt: n.updatedAt },
       })),
-      ...(tasksData.items ?? []).map((t) => ({
+      ...allTasks.map((t) => ({
         id: `task:${t.id}`, kind: "task", label: t.title, status: t.status,
         source: { table: "tasks", id: t.id, version: t.version, updatedAt: t.updatedAt },
       })),
@@ -917,7 +1113,7 @@ element("load-full-tree").addEventListener("click", async () => {
         relation: "contains",
         provenance: "declared",
       })),
-      ...(tasksData.items ?? []).map((t) => ({
+      ...allTasks.map((t) => ({
         from: t.parentTaskId ? `task:${t.parentTaskId}` : rootId,
         to: `task:${t.id}`,
         relation: "contains",
@@ -925,9 +1121,24 @@ element("load-full-tree").addEventListener("click", async () => {
       })),
       ...graph.edges.filter((e) => e.relation !== "contains"),
     ].filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to));
-    show({ ...graph, nodes, edges, partial: Boolean(treeData.truncated || tasksData.hasMore), summary: "Expanded full hierarchy view" });
+    show({
+      ...graph,
+      nodes,
+      edges,
+      partial: Boolean(treeData.truncated || hasMoreTasks),
+      summary: includeArchived ? "Expanded hierarchy (including archived)" : "Expanded full hierarchy view",
+    });
   } catch (err) {
+    if (current.signal.aborted) return;
     status.textContent = err.message;
+  }
+}
+
+element("load-full-tree").addEventListener("click", () => void loadFullHierarchy());
+element("include-archived").addEventListener("change", () => {
+  if (!activeSession || !graph) return;
+  if (element("include-archived").checked || graph.nodes.some((n) => n.status === "archived")) {
+    void loadFullHierarchy(element("include-archived").checked);
   }
 });
 
@@ -936,6 +1147,8 @@ element("load").addEventListener("submit", async (event) => {
   loadController?.abort();
   detailController?.abort();
   pollDetailController?.abort();
+  treeController?.abort();
+  searchController?.abort();
   loadController = new AbortController();
   const current = loadController;
   const project = element("project").value.trim();
@@ -951,13 +1164,23 @@ element("load").addEventListener("submit", async (event) => {
   labels.clear();
   selected = undefined;
   loadedDecisions = [];
+  loadedConversations = [];
   lastDecisionsJson = "";
+  lastConversationsJson = "";
+  decisionsPagination = { hasMore: false, nextOffset: null };
+  conversationsPagination = { hasMore: false, nextOffset: null };
+  searchPagination = { query: "", nextOffset: null, totalMatches: 0, items: [] };
   collapsedIds = new Set();
   seenActivityIds = new Set();
   activityItems = [];
   coordinates.clear();
   svg.replaceChildren();
   element("breadcrumb").replaceChildren();
+  element("search-panel").hidden = true;
+  element("search-results").replaceChildren();
+  element("search-more").hidden = true;
+  element("decisions-more").hidden = true;
+  element("conversations-more").hidden = true;
   element("changes").hidden = true;
   element("changes").querySelector("ul").replaceChildren();
   element("run-evidence").hidden = !task;
@@ -968,11 +1191,14 @@ element("load").addEventListener("submit", async (event) => {
   element("task-context-status").textContent = task ? "Loading task context…" : "";
   element("decisions-panel").hidden = true;
   element("decisions-list").replaceChildren();
+  element("conversations-panel").hidden = true;
+  element("conversations-list").replaceChildren();
   element("activity-panel").hidden = true;
   element("activity-list").replaceChildren();
   element("partial-badge").hidden = true;
   element("load-full-tree").hidden = true;
   activeSession = { project, token, repository, revision };
+  pendingManualRefresh = false;
   clearInterval(pollTimer);
   pollTimer = undefined;
   element("activity-poll").checked = false;
@@ -1043,12 +1269,23 @@ element("load").addEventListener("submit", async (event) => {
     );
     const decisions = read("decisions?limit=25").then(
       (payload) => {
-        if (current === loadController) showDecisions(payload.items);
+        if (current === loadController) showDecisions(payload.items, payload, false);
       },
       () => {
         if (current === loadController) {
           element("decisions-panel").hidden = false;
           element("decisions-status").textContent = "Decisions unavailable.";
+        }
+      },
+    );
+    const conversations = read("conversations?limit=15").then(
+      (payload) => {
+        if (current === loadController) showConversations(payload.items, payload, false);
+      },
+      () => {
+        if (current === loadController) {
+          element("conversations-panel").hidden = false;
+          element("conversations-status").textContent = "Conversation references unavailable.";
         }
       },
     );
@@ -1068,7 +1305,7 @@ element("load").addEventListener("submit", async (event) => {
         }
       },
     );
-    const [next, before] = await Promise.all([fetchGraph(revision), comparison && fetchGraph(comparison), evidence, taskCtx, decisions, activity]);
+    const [next, before] = await Promise.all([fetchGraph(revision), comparison && fetchGraph(comparison), evidence, taskCtx, decisions, conversations, activity]);
     if (current !== loadController) return;
     show(next);
     if (before) showChanges(before, next);
@@ -1110,26 +1347,128 @@ element("activity-poll").addEventListener("change", (event) => {
   }
 });
 
+function renderSearchResults() {
+  const panel = element("search-panel");
+  const list = element("search-results");
+  panel.hidden = false;
+  list.replaceChildren();
+  if (!searchPagination.items.length) {
+    const li = document.createElement("li");
+    li.textContent = "No matching records in persisted project knowledge.";
+    list.append(li);
+    element("search-more").hidden = true;
+    return;
+  }
+  for (const hit of searchPagination.items) {
+    const li = document.createElement("li");
+    const trustPrefix = hit.trustLevel === "untrusted_data" ? "[Untrusted Data] " : "";
+    const statusLabel = hit.status ? ` [${hit.status}]` : "";
+    const supLabel = hit.metadata?.supersededByDecisionId ? ` -> ${String(hit.metadata.supersededByDecisionId).slice(0, 8)}` : "";
+    const txt = document.createElement("span");
+    txt.textContent = `${trustPrefix}${hit.kind.toUpperCase()}${statusLabel}${supLabel}: ${hit.title}${hit.snippet ? " · " + hit.snippet : ""} (${hit.updatedAt})`;
+    li.append(txt);
+    if (hit.kind === "node") appendNavButton(li, "Select node", `node:${hit.id}`);
+    else if (hit.kind === "task") appendNavButton(li, "Select task", `task:${hit.id}`, hit.id);
+    else if (hit.kind === "evidence" && hit.metadata?.taskId) appendNavButton(li, "Inspect task evidence", `task:${hit.metadata.taskId}`, hit.metadata.taskId);
+    else if (hit.kind === "decision" && hit.metadata?.taskId) appendNavButton(li, "Linked task", `task:${hit.metadata.taskId}`, hit.metadata.taskId);
+    else if (hit.kind === "conversation" && Array.isArray(hit.metadata?.linkedTaskIds) && hit.metadata.linkedTaskIds[0]) {
+      appendNavButton(li, "Linked task", `task:${hit.metadata.linkedTaskIds[0]}`, hit.metadata.linkedTaskIds[0]);
+    }
+    list.append(li);
+  }
+  element("search-more").hidden = searchPagination.nextOffset === null;
+}
+
+async function runServerSearch(query, append = false) {
+  if (!activeSession || !query) return;
+  const sessionSnapshot = activeSession;
+  searchController?.abort();
+  searchController = new AbortController();
+  const current = searchController;
+  const includeArchived = Boolean(element("include-archived")?.checked);
+  const offset = append && searchPagination.nextOffset !== null ? searchPagination.nextOffset : 0;
+  try {
+    const params = new URLSearchParams({
+      q: query,
+      includeSuperseded: "true",
+      includeArchived: includeArchived ? "true" : "false",
+      limit: "15",
+      offset: String(offset),
+    });
+    const res = await fetch(`/framer/v1/projects/${encodeURIComponent(sessionSnapshot.project)}/search?${params}`, {
+      headers: { Authorization: `Bearer ${sessionSnapshot.token}` },
+      cache: "no-store",
+      signal: current.signal,
+    });
+    if (!res.ok || activeSession !== sessionSnapshot || searchController !== current) return;
+    const data = await res.json();
+    const combined = append ? [...searchPagination.items, ...(data.items ?? [])] : (data.items ?? []);
+    searchPagination = {
+      query,
+      nextOffset: data.nextOffset ?? null,
+      totalMatches: data.totalMatches ?? combined.length,
+      items: combined,
+    };
+    const omissionsNotes = [];
+    if (data.omissions?.supersededExcluded) omissionsNotes.push(`${data.omissions.supersededExcluded} superseded excluded`);
+    if (data.omissions?.archivedExcluded) omissionsNotes.push(`${data.omissions.archivedExcluded} archived excluded`);
+    if (data.omissions?.truncatedByByteBudget) omissionsNotes.push("bounded by 16 KiB limit");
+    if (data.omissions?.untrustedDataIncluded) omissionsNotes.push("includes untrusted_data");
+    element("search-meta").textContent = `${combined.length} of ${searchPagination.totalMatches} match(es)`
+      + (omissionsNotes.length ? ` · ${omissionsNotes.join(", ")}` : "");
+    renderSearchResults();
+  } catch (err) {
+    if (!current.signal.aborted && activeSession === sessionSnapshot) {
+      element("search-panel").hidden = false;
+      element("search-meta").textContent = "Search unavailable.";
+    }
+  }
+}
+
 element("jump").addEventListener("click", () => {
-  const query = element("search").value.trim().toLowerCase();
+  const rawQuery = element("search").value.trim();
+  const query = rawQuery.toLowerCase();
   if (!query || !graph) return;
   const match = graph.nodes.find((node) => `${node.label} ${node.id}`.toLowerCase().includes(query));
   if (match) {
-    // Expand ancestors so matched node is visible in 2D mind map
-    let cur = match.id;
-    while (layout2d.parentMap.has(cur)) {
-      cur = layout2d.parentMap.get(cur);
-      collapsedIds.delete(cur);
+    navigateToGraphEntity(match.id);
+  } else {
+    const decMatch = loadedDecisions.find((d) => `${d.title} ${d.rationale ?? ""}`.toLowerCase().includes(query));
+    if (decMatch && decMatch.taskId && labels.has(`task:${decMatch.taskId}`)) {
+      navigateToGraphEntity(`task:${decMatch.taskId}`);
+    } else {
+      status.textContent = "Querying full project knowledge…";
     }
-    select(match.id);
-    return;
   }
-  const decMatch = loadedDecisions.find((d) => `${d.title} ${d.rationale ?? ""}`.toLowerCase().includes(query));
-  if (decMatch && decMatch.taskId && labels.has(`task:${decMatch.taskId}`)) {
-    select(`task:${decMatch.taskId}`);
-    return;
+  void runServerSearch(rawQuery, false);
+});
+
+element("search-more").addEventListener("click", () => {
+  if (searchPagination.query && searchPagination.nextOffset !== null) {
+    void runServerSearch(searchPagination.query, true);
   }
-  status.textContent = "No matching node, task, or decision in the loaded selection.";
+});
+
+element("decisions-more").addEventListener("click", async () => {
+  if (!activeSession || !decisionsPagination.hasMore || decisionsPagination.nextOffset === null) return;
+  const sessionSnapshot = activeSession;
+  const res = await fetch(`/framer/v1/projects/${encodeURIComponent(sessionSnapshot.project)}/decisions?limit=25&offset=${decisionsPagination.nextOffset}`, {
+    headers: { Authorization: `Bearer ${sessionSnapshot.token}` }, cache: "no-store",
+  });
+  if (!res.ok || activeSession !== sessionSnapshot) return;
+  const data = await res.json();
+  showDecisions(data.items, data, true);
+});
+
+element("conversations-more").addEventListener("click", async () => {
+  if (!activeSession || !conversationsPagination.hasMore || conversationsPagination.nextOffset === null) return;
+  const sessionSnapshot = activeSession;
+  const res = await fetch(`/framer/v1/projects/${encodeURIComponent(sessionSnapshot.project)}/conversations?limit=15&offset=${conversationsPagination.nextOffset}`, {
+    headers: { Authorization: `Bearer ${sessionSnapshot.token}` }, cache: "no-store",
+  });
+  if (!res.ok || activeSession !== sessionSnapshot) return;
+  const data = await res.json();
+  showConversations(data.items, data, true);
 });
 
 element("filter-kind").addEventListener("change", () => {

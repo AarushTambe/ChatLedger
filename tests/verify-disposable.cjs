@@ -15,6 +15,7 @@ const env = { ...process.env, DOTENV_CONFIG_PATH: os.devNull };
 const evidenceOnly = process.argv[2] === "--task-run-evidence-only";
 const readinessOnly = process.argv[2] === "--schema-readiness-only";
 const frontendOnly = process.argv[2] === "--frontend-only";
+const idempotencyOnly = process.argv[2] === "--task-idempotency-only";
 for (const key of Object.keys(env)) {
   if (/^(PG|DATABASE_URL$|CHATLEDGER_(?!TEST_)|NODE_OPTIONS$|FRAMER_TEST_)/i.test(key)) delete env[key];
 }
@@ -70,6 +71,10 @@ async function verify() {
       run(node, ["--import", "tsx", "--test", "tests/test-frontend-qualification.ts"]);
       return;
     }
+    if (idempotencyOnly) {
+      run(node, ["--import", "tsx", "--test", "tests/test-task-idempotency.ts"]);
+      return;
+    }
     if (evidenceOnly) {
       run(node, ["--import", "tsx", "--test", "tests/test-task-run-evidence.ts"]);
       return;
@@ -88,12 +93,15 @@ async function verify() {
     }
     run(node, ["--import", "tsx", "--test", "tests/test-repository-observations.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-task-repository-links.ts"]);
+    run(node, ["--import", "tsx", "--test", "tests/test-task-idempotency.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-task-run-evidence.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-control-pages.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-dec04-intelligence.ts"]);
+    run(node, ["--import", "tsx", "--test", "tests/test-migrations-010-012.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/framer-consumer-smoke.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-live-context.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-frontend-qualification.ts"]);
+    run(node, ["--import", "tsx", "--test", "tests/test-product-maturity.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-schema-readiness.ts"]);
   } finally {
     if (started) run("pg_ctl", ["-D", data, "-w", "-m", "fast", "stop"]);

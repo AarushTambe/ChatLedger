@@ -1,4 +1,5 @@
 import express, { type ErrorRequestHandler } from "express";
+import { pool } from "./db";
 import { findLocalOwnerId } from "./local-owner";
 import {
   archiveNode,
@@ -31,6 +32,7 @@ function formatNode(n: ProjectNode & { depth?: number }) {
     lifecycleState: n.lifecycle_state,
     sortOrder: n.sort_order,
     metadata: n.metadata,
+    sourceConversationId: n.source_conversation_id,
     version: n.version,
     createdAt: n.created_at.toISOString(),
     updatedAt: n.updated_at.toISOString(),
@@ -138,13 +140,29 @@ nodesRouter.get("/nodes/:nodeId/children", async (req, res) => {
 });
 
 nodesRouter.post("/nodes", express.json({ limit: "16kb", inflate: false }), async (req, res) => {
-  const { parentId, nodeType, name, relativePath, description, lifecycleState, sortOrder, metadata } = req.body ?? {};
+  const {
+    parentId,
+    nodeType,
+    name,
+    relativePath,
+    description,
+    lifecycleState,
+    sortOrder,
+    metadata,
+    sourceConversationId,
+  } = req.body ?? {};
   if (!validNodeTypes.includes(nodeType) || typeof name !== "string" || !name.trim() || name.trim().length > 160) {
     res.status(400).json({ error: "Valid nodeType and non-empty name (<=160 chars) are required." });
     return;
   }
   if (parentId !== undefined && !evidenceUuid(parentId)) {
     res.status(400).json({ error: "parentId must be a valid UUID." });
+    return;
+  }
+  const resolvedSourceConversationId =
+    sourceConversationId === undefined || sourceConversationId === null ? null : evidenceUuid(sourceConversationId);
+  if (sourceConversationId !== undefined && sourceConversationId !== null && !resolvedSourceConversationId) {
+    res.status(400).json({ error: "sourceConversationId must be a valid UUID or null." });
     return;
   }
   if (lifecycleState !== undefined && !validActiveStates.includes(lifecycleState)) {
@@ -171,6 +189,16 @@ nodesRouter.post("/nodes", express.json({ limit: "16kb", inflate: false }), asyn
       res.status(404).json({ error: "Parent node not found." });
       return;
     }
+    if (resolvedSourceConversationId) {
+      const convCheck = await pool.query(
+        "SELECT 1 FROM projects_conversations WHERE user_id = $1 AND project_id = $2 AND conversation_id = $3",
+        [scope.ownerId, scope.projectId, resolvedSourceConversationId],
+      );
+      if (convCheck.rowCount === 0) {
+        res.status(404).json({ error: "Source conversation not found in this project." });
+        return;
+      }
+    }
     const node = await createNode({
       userId: scope.ownerId,
       projectId: scope.projectId,
@@ -182,11 +210,14 @@ nodesRouter.post("/nodes", express.json({ limit: "16kb", inflate: false }), asyn
       lifecycleState,
       sortOrder,
       metadata,
+      sourceConversationId: resolvedSourceConversationId,
     });
     res.status(201).json({ schemaVersion: 1, node: formatNode(node) });
   } catch (error) {
     const msg = error instanceof Error ? error.message : "";
-    if (msg.includes("Parent node not found")) res.status(404).json({ error: msg });
+    if (msg.includes("Parent node not found") || msg.includes("Source conversation not found")) {
+      res.status(404).json({ error: msg });
+    }
     else if (msg.includes("duplicate key") || msg.includes("archived")) res.status(409).json({ error: msg });
     else res.status(503).json({ error: "Unable to create node." });
   }
@@ -194,7 +225,7 @@ nodesRouter.post("/nodes", express.json({ limit: "16kb", inflate: false }), asyn
 
 nodesRouter.patch("/nodes/:nodeId", express.json({ limit: "16kb", inflate: false }), async (req, res) => {
   const nodeId = evidenceUuid(req.params.nodeId);
-  const { expectedVersion, name, nodeType, relativePath, description, lifecycleState, sortOrder, metadata } = req.body ?? {};
+  const { expectedVersion, name, nodeType, relativePath, description, lifecycleState, sortOrder, metadata, sourceConversationId } = req.body ?? {};
   if (!nodeId || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
     res.status(400).json({ error: "Valid node UUID and positive integer expectedVersion are required." });
     return;
@@ -205,6 +236,16 @@ nodesRouter.patch("/nodes/:nodeId", express.json({ limit: "16kb", inflate: false
   }
   if (lifecycleState !== undefined && !validActiveStates.includes(lifecycleState)) {
     res.status(400).json({ error: "Invalid lifecycleState." });
+    return;
+  }
+  const resolvedSourceConversationId =
+    sourceConversationId === undefined
+      ? undefined
+      : sourceConversationId === null
+        ? null
+        : evidenceUuid(sourceConversationId);
+  if (sourceConversationId !== undefined && sourceConversationId !== null && !resolvedSourceConversationId) {
+    res.status(400).json({ error: "sourceConversationId must be a valid UUID or null." });
     return;
   }
   try {
@@ -226,6 +267,7 @@ nodesRouter.patch("/nodes/:nodeId", express.json({ limit: "16kb", inflate: false
       lifecycleState,
       sortOrder,
       metadata,
+      sourceConversationId: resolvedSourceConversationId,
     });
     res.json({ schemaVersion: 1, node: formatNode(updated) });
   } catch (error) {
