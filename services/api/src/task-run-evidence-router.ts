@@ -45,9 +45,15 @@ taskRunEvidenceRouter.post("/", express.json({ limit: "2kb", inflate: false }), 
   try {
     const result = await recordRunEvidence(ownerId, projectId, taskId, input);
     if (result.state === "missing") res.status(404).json({ error: "Task or checkpoint not found." });
-    else if (result.state === "conflict") res.status(409).json({ error: "Run ID already has different evidence." });
+    else if (result.state === "review_context_required") {
+      res.status(400).json({ error: "New managed-local-verified evidence requires reviewContextRevision and reviewContextAlgorithm.", code: "REVIEW_CONTEXT_REQUIRED" });
+    } else if (result.state === "unsupported_review_algorithm") {
+      res.status(409).json({ error: "Unsupported review context algorithm; refresh with review-context:v2.", code: "UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM" });
+    } else if (result.state === "conflict") res.status(409).json({ error: "Run ID already has different evidence." });
     else if (result.state === "stale") {
       res.status(409).json({ error: "Project graph has changed since checkpoint.", code: "STALE_GRAPH_CHECKPOINT" });
+    } else if (result.state === "stale_review_context") {
+      res.status(409).json({ error: "Reviewed task context has changed since review.", code: "STALE_REVIEW_CONTEXT" });
     } else if (result.state === "busy") {
       res.status(503).json({ error: "Project graph is busy; retry shortly." });
     } else res.json(result.receipt);

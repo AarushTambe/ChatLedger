@@ -16,6 +16,8 @@ type Run = {
   sourceSha256?: string | null;
   candidateSha256?: string | null;
   testSha256?: string | null;
+  reviewContextRevision?: string | null;
+  reviewContextAlgorithm?: string | null;
   createdAt: string;
 };
 
@@ -69,11 +71,14 @@ const listPage = (resource: "projects" | "tasks" | "runs"): RequestHandler => as
     } else {
       const { rows } = await pool.query<Run>(`
         SELECT r."runId", r.mode, r.outcome, r."checkpointRevision", r."artifactSha256",
-          r."sourceSha256", r."candidateSha256", r."testSha256", r."createdAt"
+          r."sourceSha256", r."candidateSha256", r."testSha256",
+          r."reviewContextRevision", r."reviewContextAlgorithm", r."createdAt"
         FROM tasks t LEFT JOIN LATERAL (
           SELECT run_id AS "runId", mode, outcome, checkpoint_revision AS "checkpointRevision",
             artifact_sha256 AS "artifactSha256", source_sha256 AS "sourceSha256",
             candidate_sha256 AS "candidateSha256", test_sha256 AS "testSha256",
+            review_context_revision AS "reviewContextRevision",
+            review_context_algorithm AS "reviewContextAlgorithm",
             created_at, ${timestamp} AS "createdAt"
           FROM task_run_evidence
           WHERE user_id=t.user_id AND project_id=t.project_id AND task_id=t.id
@@ -85,8 +90,15 @@ const listPage = (resource: "projects" | "tasks" | "runs"): RequestHandler => as
       if (!rows.length) res.status(404).json({ error: "Project or task not found." });
       else {
         const items = rows.filter(row => row.runId !== null).map((row) => {
-          if (row.mode === "managed-local-verified") return row;
-          const { sourceSha256: _s, candidateSha256: _c, testSha256: _t, ...rest } = row;
+          if (row.mode === "managed-local-verified") {
+            if (row.reviewContextRevision !== null) return row;
+            const { reviewContextRevision: _rcr, reviewContextAlgorithm: _rca, ...managedLegacy } = row;
+            return managedLegacy;
+          }
+          const {
+            sourceSha256: _s, candidateSha256: _c, testSha256: _t,
+            reviewContextRevision: _rcr, reviewContextAlgorithm: _rca, ...rest
+          } = row;
           return rest;
         });
         res.json(makeControlPage(items, limit, scope, row => ({ id: row.runId, createdAt: row.createdAt })));

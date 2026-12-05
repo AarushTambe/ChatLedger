@@ -6,7 +6,7 @@ Date: 2026-12-03 | Machine-readable contract: `docs/openapi.v1.json` | Consumer 
 - **Authentication**: `Authorization: Bearer <CHATLEDGER_LOCAL_TOKEN>` (43–128 chars `[A-Za-z0-9_-]`). Missing/invalid token returns `401`.
 - **Caching**: All `/framer/v1/*` responses emit `Cache-Control: no-store`.
 - **Readiness**: `GET /framer/v1/readiness` → `200 { schemaVersion: 1, ready: true, missingMigrations: [] }` or `503` (`MIGRATIONS_MISSING | SCHEMA_MISMATCH | OWNER_MISSING | UNAVAILABLE`).
-- **Capabilities Discovery**: `GET /framer/v1/capabilities` → returns `apiVersion: "v1"`, `revisionAlgorithm: "full-v2"`, `features`, `limits`, and `deferred` capabilities.
+- **Capabilities Discovery**: `GET /framer/v1/capabilities` → returns `apiVersion: "v1"`, `revisionAlgorithm: "full-v2"`, `reviewContextAlgorithm: "review-context:v2"`, `features` (`conversations`, `decisionLifecycle`, `reviewContextFreshness`, etc.), `limits`, and `deferred` (`ADR-011` migration `013`, `ADR-012` Option B).
 
 ## 2. Responsibility & Capability Matrix
 
@@ -16,29 +16,40 @@ Date: 2026-12-03 | Machine-readable contract: `docs/openapi.v1.json` | Consumer 
 | **Projects** | `GET/POST /projects`, `GET/PATCH /projects/:id` (`Idempotency-Key` on create) | Project selection & explicit creation intent |
 | **Hierarchy** | `GET /projects/:id/tree`, `POST/GET/PATCH /nodes`, `move`, `archive` | Logical tree proposals & versioned updates |
 | **Tasks & Dependencies** | `GET/POST /tasks`, `GET /tasks/:taskId`, `PATCH /status`, `POST /dependencies`, `POST/DELETE /nodes` | Explicit task mutations & owner-approved completion |
-| **Decisions** | `GET/POST /projects/:id/decisions` (`title`, `rationale`, `details`, `taskId`) *(Note: `001` schema has no `status`/`superseded_by` column)* | Explicit decision proposals (no auto-ingestion from markdown) |
+| **Decisions & Lifecycle** | `GET/POST /decisions`, `POST /decisions/:id/accept`, `POST /decisions/:id/supersede`, `POST/DELETE /decisions/:id/nodes` (`unknown` legacy default, `proposed`, `accepted`, `superseded`) | Explicit decision proposals (no auto-ingestion from markdown) |
+| **Conversations (Untrusted)** | `GET/POST /conversations` (bounded summary/excerpt, UTF-8 SHA-256, `provenance`, `summaryOrigin`, `externalRef` dedup), `POST .../conversations/:id/tasks` | Opt-in conversation provenance association (never authoritative instructions) |
 | **Repository Intelligence** | `POST/GET /observations`, `POST/GET /task-links`, `GET /reconciliation`, `GET /control/.../projection` | Repository indexing, file scanning & observation capture |
-| **Context & Continuity** | `GET /projects/:id/context`, `GET /tasks/:taskId/context` (`<= 16 KiB` UTF-8 with `omissions`, `blockers`, `recentEvidence`) | Execution orchestration, worker leases, budgets & recovery policy |
+| **Context & Continuity** | `GET /projects/:id/context`, `GET /tasks/:taskId/context` (`<= 16 KiB` UTF-8 with `reviewContextRevision`, `omissions`, `blockers`, `recentEvidence`, bounded `recentConversations`) | Execution orchestration, worker leases, budgets & recovery policy |
 | **Graph & Checkpoints** | `GET /graph` (`80/40/160` bounded + `full-v2` revision), `GET /graph/path`, `POST/GET /checkpoints` | Pre-run checkpoint capture & scope reassessment |
-| **Evidence & Activity** | `POST/GET /run-evidence`, `GET /activity` (keyset cursor), `POST /tasks/:taskId/milestones` (`Idempotency-Key`) | Verification execution, SHA-256 digests & retry backoff |
+| **Evidence & Activity** | `POST/GET /run-evidence` (`review-context:v2` + `full-v2` atomic gate), `GET /activity`, `POST /tasks/:taskId/milestones` | Verification execution, SHA-256 digests & retry backoff |
 
-## 3. Authoritative Revision (`full-v2`) & Evidence Publication
-- `POST /framer/v1/projects/:id/checkpoints` acquires `chatledger:project_graph` lock, computes `readFullProjectRevision` (`chatledger:project-graph:v2` SHA-256 over all active `project_nodes`, all `tasks`, and all `task_dependencies`), and stores the checkpoint.
+## 3. Authoritative Revisions (`full-v2` & `review-context:v2`) & Evidence Publication
+- **Task Creation Idempotency (`CL-FIX-001`)**:
+  - `POST /framer/v1/projects/:id/tasks` executes `createTaskIdempotent` in one advisory-locked transaction (`task-create:<owner>:<project>:<key>` + `lockProjectGraph`), binding normalized `{ title, description, acceptanceCriteria, priority, parentTaskId }` (`idempotency_v: 2`). Replay returns `200` with immutable creation receipt even after subsequent status edits; differing payload or legacy receipt fails closed (`409`).
+- **Semantic Review-Context Freshness (`review-context:v2` — Migrations `010` & `012`)**:
+  - `GET /framer/v1/projects/:id/tasks/:taskId/context` returns `graph.revision` (`full-v2`), `graph.reviewContextRevision`, and `graph.reviewContextAlgorithm: "review-context:v2"`.
+  - `review-context:v2` hashes: `full-v2` graph digest + target task fields (`description`, `acceptance_criteria`, `status`, `priority`, `version`) + parent + subtasks + prerequisites/dependents + `task_nodes` joined to `project_nodes` + active node semantics + pinned `task_repository_links` + applicable `decisions` (`task_id = :taskId`, project-wide, or subsystem `decision_nodes` intersecting `task_nodes`, including `status`, `superseded_by_decision_id`, and `nodeIds`). Excludes volatile `activity_events`, `task_run_evidence`, untrusted `conversations`, and unrelated task/subsystem decisions.
+  - All review-context writers (`projects`, `nodes`, `tasks`, `task_nodes`, `task_dependencies`, `decisions`, `decision_nodes`, `task_repository_links`) acquire `lockProjectGraph`.
+- `POST /framer/v1/projects/:id/checkpoints` acquires `lockProjectGraph` and stores the `full-v2` checkpoint.
 - `POST /framer/v1/projects/:id/tasks/:taskId/run-evidence`:
-  - **Exact replay** of committed `(userId, projectId, taskId, runId)` returns `200` with saved receipt even after graph edits (0 duplicate audits).
-  - **Conflicting `runId` / mixed mode** returns `409`.
-  - **Stale first-time `managed-local-verified`** (including legacy `v1` checkpoint hashes) returns `409 { error, code: "STALE_GRAPH_CHECKPOINT" }`. Framer must preserve artifact, refresh context/checkpoint, reassess, and re-verify before generating a new `runId`.
-  - **Transient `503`** (`55P03` lock timeout, `40P01` deadlock, `57014` statement timeout): retry with bounded backoff using identical `runId` and payload.
+  - **Historical exact replay** (including legacy `008`/`009` `null` review-revision 8-field payloads) runs **before** freshness checks and returns `200` even after mutations, without mutating historical receipts.
+  - **New `managed-local-verified` submission**: requires BOTH `checkpointRevision` (`full-v2`) AND `reviewContextRevision` + `reviewContextAlgorithm: "review-context:v2"`.
+    - Missing `reviewContextRevision`/`reviewContextAlgorithm` -> `400 { code: "REVIEW_CONTEXT_REQUIRED" }`.
+    - Non-`review-context:v2` algorithm -> `409 { code: "UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM" }`.
+    - Stale `checkpointRevision` -> `409 { code: "STALE_GRAPH_CHECKPOINT" }`.
+    - Stale `reviewContextRevision` -> `409 { code: "STALE_REVIEW_CONTEXT" }`.
+    - On `409 STALE_*`, Framer must refresh context & checkpoint, reassess, re-verify independently, and allocate a new `runId`.
+  - **Transient `503`** (`55P03`/`40P01`/`57014`): retry with bounded backoff using identical `runId` and payload.
   - **Canonical invariant**: Evidence and milestone writes never alter `tasks.status` or `tasks.version`.
 
 ## 4. Exact Windows PowerShell Launch & Readiness Commands
 ```powershell
-# 1. Configure .env with DATABASE_URL, CHATLEDGER_OWNER_EMAIL, CHATLEDGER_OWNER_NAME, CHATLEDGER_LOCAL_TOKEN
+# 1. Configure .env with DATABASE_URL, CHATLEDGER_OWNER_EMAIL, CHATLEDGER_OWNER_NAME, CHATLEDGER_LOCAL_TOKEN (43-128 base64url)
 # 2. Verify/apply pending migrations (owner DB already at 001-009; inspect readiness first)
 npm run db:migrate
-# 3. Start local API server (binds 127.0.0.1 only)
-npm run dev:api
+# 3. Start local API server on 127.0.0.1:3003 (binds 127.0.0.1 only)
+$env:PORT = '3003'; npm run dev:api
 # 4. Verify readiness (in another shell using $env:CHATLEDGER_LOCAL_TOKEN)
-Invoke-RestMethod -Uri "http://127.0.0.1:4000/framer/v1/readiness" -Headers @{ Authorization = "Bearer $env:CHATLEDGER_LOCAL_TOKEN" }
+Invoke-RestMethod -Uri "http://127.0.0.1:3003/framer/v1/readiness" -Headers @{ Authorization = "Bearer $env:CHATLEDGER_LOCAL_TOKEN" }
 # 5. Stop gracefully with Ctrl+C in the server shell
 ```

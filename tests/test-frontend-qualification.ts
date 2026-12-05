@@ -184,11 +184,16 @@ test("frontend workspace qualification against disposable PostgreSQL", { timeout
   const { revision } = await (await fetch(`${apiBase}/projects/${projA.id}/checkpoints`, {
     method: "POST", headers: { Authorization: `Bearer ${token}` },
   })).json();
+  const t2Ctx = await (await fetch(`${apiBase}/projects/${projA.id}/tasks/${t2.id}/context`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })).json();
   await fetch(`${apiBase}/projects/${projA.id}/tasks/${t2.id}/run-evidence`, {
     method: "POST", headers: auth,
     body: JSON.stringify({
       runId: randomUUID(), mode: "managed-local-verified", outcome: "completed",
       checkpointRevision: revision, artifactSha256: "2".repeat(64), sourceSha256: "3".repeat(64), candidateSha256: "4".repeat(64), testSha256: "5".repeat(64),
+      reviewContextRevision: t2Ctx.graph.reviewContextRevision,
+      reviewContextAlgorithm: "review-context:v2",
     }),
   });
 
@@ -282,8 +287,9 @@ test("frontend workspace qualification against disposable PostgreSQL", { timeout
   const revisionBeforePoll = await cdp.eval("document.querySelector('#status').textContent");
 
   // Unchanged revision poll leaves status & transform untouched
+  const prevRefreshTime = await cdp.eval("document.querySelector('#activity-refresh-time').textContent");
   await cdp.eval("document.querySelector('#activity-refresh').click()");
-  await new Promise((r) => setTimeout(r, 150));
+  await waitFor(`document.querySelector('#activity-refresh-time').textContent !== ${JSON.stringify(prevRefreshTime)}`);
   assert.equal(await cdp.eval("document.querySelector('#status').textContent"), revisionBeforePoll);
   assert.equal(await cdp.eval("document.querySelector('#viewport-2d').getAttribute('transform')"), savedTransform);
 
@@ -296,16 +302,46 @@ test("frontend workspace qualification against disposable PostgreSQL", { timeout
     method: "POST", headers: auth,
     body: JSON.stringify({ title: "Live sync verified", rationale: "Preserve camera and branches", taskId: t2.id }),
   });
+  await fetch(`${apiBase}/projects/${projA.id}/conversations`, {
+    method: "POST", headers: auth,
+    body: JSON.stringify({
+      title: "XSS <img src=x onerror=\"window.__xss=3\">",
+      source: "framer",
+      externalRef: "fe-conv-001",
+      summary: "Untrusted summary check",
+      summaryOrigin: "ai-generated",
+      provenance: "framer-supplied",
+      taskId: t2.id,
+    }),
+  });
   await fetch(`${apiBase}/projects/${projA.id}/tasks/${t2.id}/milestones`, {
     method: "POST", headers: { ...auth, "Idempotency-Key": "fe-reg-milestone-1" },
     body: JSON.stringify({ milestone: "Frontend regression check", kind: "verification" }),
   });
 
   await cdp.eval("document.querySelector('#activity-refresh').click()");
-  await waitFor("document.querySelectorAll('#decisions-list li').length === 2 && document.querySelector('#task-context-status').textContent.includes('In Progress (v3)')");
+  await waitFor("document.querySelectorAll('#decisions-list li').length === 2 && document.querySelectorAll('#conversations-list li').length === 1 && document.querySelector('#task-context-status').textContent.includes('In Progress (v3)') && document.querySelector('#task-context-status').textContent.includes('review ')");
+  assert.equal(await cdp.eval("window.__xss"), undefined);
   assert.notEqual(await cdp.eval("document.querySelector('#status').textContent"), revisionBeforePoll);
   assert.equal(await cdp.eval("document.querySelector('#viewport-2d').getAttribute('transform')"), savedTransform);
   assert.equal(await cdp.eval("document.querySelectorAll('#map-2d .node-card').length"), beforeCollapseCount - 1);
+
+  // Backlog > 2 pages (34 new milestone events) bridges cursor without gaps or duplicates.
+  for (let i = 0; i < 34; i++) {
+    const msBurst = await fetch(`${apiBase}/projects/${projA.id}/tasks/${t2.id}/milestones`, {
+      method: "POST",
+      headers: { ...auth, "Idempotency-Key": `fe-burst-ms-${String(i).padStart(4, "0")}` },
+      body: JSON.stringify({ milestone: `Burst-${String(i).padStart(2, "0")}`, kind: "verification" }),
+    });
+    assert.equal(msBurst.status, 201);
+  }
+  await cdp.eval("document.querySelector('#activity-refresh').click()");
+  await waitFor("document.querySelector('#activity-list li')?.textContent?.includes('Burst-33')");
+  const burstTexts = await cdp.eval("[...document.querySelectorAll('#activity-list li')].map(li => li.textContent)");
+  assert.equal(burstTexts.length, 50);
+  assert.ok(burstTexts.some((t: string) => t.includes("Burst-33")));
+  assert.ok(burstTexts.some((t: string) => t.includes("Burst-00")));
+  assert.equal(new Set(burstTexts).size, burstTexts.length);
 
   // Duplicate poll does not duplicate activity rows
   const countAfterSync = await cdp.eval("document.querySelectorAll('#activity-list li').length");
@@ -341,6 +377,12 @@ test("frontend workspace qualification against disposable PostgreSQL", { timeout
   await waitFor("document.querySelector('#partial-badge').hidden === false && document.querySelectorAll('#map-2d .node-card').length > 0");
   await cdp.eval("document.querySelector('#load-full-tree').click()");
   await waitFor("document.querySelector('#status').textContent.includes('Expanded full hierarchy view')");
+
+  // Gate 4: Search panel queries backend knowledge search and displays bounded results cleanly
+  await cdp.eval(`(() => { const s = document.querySelector('#project-select'); s.value = ${JSON.stringify(projA.id)}; s.dispatchEvent(new Event('change')); })()`);
+  await waitFor("document.querySelectorAll('#map-2d .node-card').length >= 5");
+  await cdp.eval(`document.querySelector('#search').value = 'Live'; document.querySelector('#jump').click();`);
+  await waitFor("document.querySelector('#search-panel').hidden === false && document.querySelectorAll('#search-results li').length >= 1");
 
   const { rows: [t2Db] } = await pool.query("SELECT status, version FROM tasks WHERE id = $1", [t2.id]);
   assert.deepEqual(t2Db, { status: "In Progress", version: 3 });

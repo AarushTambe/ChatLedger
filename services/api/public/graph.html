@@ -50,8 +50,11 @@
     .node-card.kind-task rect { fill: #152b2c; stroke: #5ab6a8; }
     .node-card.status-Blocked rect { stroke: #e37b7b; fill: #2c191d; }
     .node-card.status-Done rect { stroke: #79dbca; }
+    .node-card.status-missing rect { stroke: #d9a441; stroke-dasharray: 3 2; }
+    .node-card.status-archived rect { stroke: #6e7b8f; stroke-dasharray: 3 3; opacity: .72; }
     .node-card.selected rect { stroke: #f7cb73; stroke-width: 2.2; }
     .node-card.impacted rect { stroke: #f7cb73; }
+    .nav-chip { display: inline-block; margin: .2rem .35rem .2rem 0; padding: .2rem .5rem; font-size: .8rem; border-radius: .35rem; }
     .node-card text { fill: #e5edf8; font-size: 12px; pointer-events: none; }
     .node-card .sub { fill: #a9bed8; font-size: 10px; }
     .edge-line { fill: none; stroke: #4b6789; stroke-width: 1.4; }
@@ -102,12 +105,21 @@
     <label>Task status <select id="filter-status"><option value="">All statuses</option><option value="Proposed">Proposed</option><option value="Open">Open</option><option value="In Progress">In Progress</option><option value="Blocked">Blocked</option><option value="Done">Done</option><option value="Cancelled">Cancelled</option></select></label>
     <label>Relationship <select id="relation"><option value="">All</option></select></label>
     <label>Trace <select id="impact"><option value="">Off</option><option value="incoming">Incoming</option><option value="outgoing">Outgoing</option></select></label>
+    <label style="display:flex; align-items:center; gap:.35rem;"><input id="include-archived" type="checkbox" style="min-width:auto;">Include archived</label>
     <button id="clear-filters" type="button">Reset filters</button>
     <button id="expand-all" type="button">Expand all</button>
     <button id="collapse-all" type="button">Collapse branches</button>
     <button id="fit-view" type="button">Fit view</button>
     <button id="reset" type="button">Reset camera</button>
   </div>
+  <section class="pane" id="search-panel" aria-labelledby="search-heading" style="margin:.6rem 0; padding:.8rem;" hidden>
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:.5rem;">
+      <h2 id="search-heading" style="margin:0; font-size:1rem;">Project knowledge search</h2>
+      <span id="search-meta" class="meta" role="status"></span>
+    </div>
+    <ul id="search-results"></ul>
+    <button id="search-more" type="button" hidden>Load more results</button>
+  </section>
   <div class="layout">
     <section class="pane viewport" aria-label="Interactive project map">
       <svg id="map-2d" tabindex="0" role="img" aria-label="2D expandable project mind map"></svg>
@@ -142,8 +154,15 @@
       <h2 id="decisions-heading">Persisted decisions</h2>
       <p id="decisions-status" role="status"></p>
       <ul id="decisions-list"></ul>
+      <button id="decisions-more" type="button" hidden>Load more decisions</button>
     </section>
   </div>
+  <section class="pane" id="conversations-panel" aria-labelledby="conversations-heading" style="margin-top: .9rem; padding: .95rem;" hidden>
+    <h2 id="conversations-heading">Conversation references (untrusted excerpts &amp; provenance)</h2>
+    <p id="conversations-status" role="status"></p>
+    <ul id="conversations-list"></ul>
+    <button id="conversations-more" type="button" hidden>Load more conversations</button>
+  </section>
   <section class="pane" id="activity-panel" aria-labelledby="activity-heading" style="margin-top: .9rem; padding: .95rem;" hidden>
     <div class="toolbar" style="margin-top: 0; justify-content: space-between;">
       <h2 id="activity-heading">Recent durable activity</h2>

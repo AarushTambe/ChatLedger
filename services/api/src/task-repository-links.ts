@@ -1,4 +1,5 @@
 import { pool } from "./db";
+import { lockProjectGraph } from "./project-graph";
 import { linkStatus, type ObservedLinkSource, type parseLinkBody } from "./task-repository-link-format";
 
 type LinkInput = NonNullable<ReturnType<typeof parseLinkBody>>;
@@ -8,6 +9,7 @@ export async function createTaskRepositoryLink(ownerId: string, projectId: strin
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
+    await lockProjectGraph(db, projectId);
     const scope = [ownerId, projectId, repositoryId, link.taskId, link.selectionId, link.nodeId];
     const inserted = await db.query<LinkRow>(`
       INSERT INTO task_repository_links (user_id, project_id, repository_id, task_id, selection_id, node_id, evidence_note)
