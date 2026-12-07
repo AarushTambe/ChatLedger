@@ -1,6 +1,6 @@
 # ADR-020 (proposed): verification checks and artifact references (migration 014)
 
-Status: **Proposed — needs owner approval and Framer (Codex) agreement before any schema or route is written.**
+Status: **Paused (2026-12-07).** The owner chose to finish ChatLedger as a standalone memory layer first (`docs/STANDALONE_DEFINITION_OF_DONE.md`). These records only matter when Framer publishes attempts; revisit then. No schema or route written.
 Closes: acceptance Gate 2 "structured test intelligence" and "artifact references"; matrix rows "Test results and verification artifacts" and "Persist actual implementation and verification outcomes".
 Supersedes: sections 2–3 of the original ADR-011 proposal (`execution_test_runs`, `execution_test_results`, `execution_artifacts`), which ADR-011's amendment deferred.
 

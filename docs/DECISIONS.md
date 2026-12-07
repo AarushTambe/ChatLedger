@@ -183,7 +183,7 @@ Status: Proposed — Isolated Preview Verified Pending Owner Visual Approval (Ex
 - **Checkpoint Boundary**: Isolated preview lives at `/framer/preview` (`services/api/public/preview/*`) driven by `tests/run-obsidian-preview.ts` against a disposable PostgreSQL 18 cluster (`DEMO`-badged vaults). Production `/framer/graph` remains untouched pending explicit owner approval.
 
 ## ADR-020: Verification Checks and Artifact References (Migration 014)
-Status: **Proposed (2026-12-07)**: needs owner approval and Framer agreement; no schema or route written. Full text: `docs/proposals/ADR-020-verification-checks-and-artifact-references.md`.
+Status: **Paused (2026-12-07)**: owner chose standalone ChatLedger first (`docs/STANDALONE_DEFINITION_OF_DONE.md`); revisit when Framer work resumes. No schema or route written. Full text: `docs/proposals/ADR-020-verification-checks-and-artifact-references.md`.
 Records Framer's actual per-attempt checks (phase, outcome `passed | failed | not-run`, revision, diagnostic codes) and content-addressed artifact references (sha256, size, role, optional media type) on the terminal attempt transition. Defers per-test-case results until a Framer runner produces them.
 
 ## CL-CLAUDE-001 | Read-only integration scope

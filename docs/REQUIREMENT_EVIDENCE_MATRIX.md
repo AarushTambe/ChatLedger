@@ -2,7 +2,9 @@
 
 Date: 2026-12-07 · Branch `adr-011-execution-lineage` at `c916b4b` · Source: `MASTER_VISION.md` §§3, 4, 6, 7, 9–11, checked against `CHATLEDGER_DEFINITIVE_PRODUCT_ACCEPTANCE.md`.
 
-**Verdict: INCOMPLETE.** Failing gates: 2 (test results and artifacts are digests only), 4 (dashboard unusable with a token; UI not re-qualified), 5 (no native joint run with Framer), 6 (owner cutover not done). Gate 1 is partly met; Gate 3 is largely met.
+> **2026-12-07:** the owner chose to finish ChatLedger standalone first. Current target: `docs/STANDALONE_DEFINITION_OF_DONE.md`. This matrix remains the record for the combined ChatLedger + Framer product.
+
+**Verdict (combined product): INCOMPLETE.** Failing gates: 2 (test results and artifacts are digests only), 4 (dashboard unusable with a token; UI not re-qualified), 5 (no native joint run with Framer), 6 (owner cutover not done). Gate 1 is partly met; Gate 3 is largely met.
 
 ## Status levels
 
