@@ -203,10 +203,10 @@ app.get("/framer/graph", requireDirectLoopback, (_req, res) => {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
-  }).sendFile(path.join(graphPublic, "graph.html"));
+  }).sendFile("graph.html", { root: graphPublic });
 });
 app.get("/framer/graph.js", requireDirectLoopback, (_req, res) => {
-  res.set("X-Content-Type-Options", "nosniff").sendFile(path.join(graphPublic, "graph.js"));
+  res.set("X-Content-Type-Options", "nosniff").sendFile("graph.js", { root: graphPublic });
 });
 
 app.get("/framer/v1/projects/:id/context", async (req, res) => {

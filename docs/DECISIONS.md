@@ -168,6 +168,12 @@ Status: Implemented & Locally Tested on Disposable PostgreSQL 18 (Owner DB Upgra
 - **`CL-FIX-001`**: `createTaskIdempotent` (`tasks-repository.ts` + `tasks-router.ts`) runs inside one transaction under `task-create:<owner>:<project>:<key>` + `lockProjectGraph`, returning `200` exact original receipt even after subsequent edits and failing closed (`409`) on payload conflict or incomplete legacy receipts.
 - **`CL-FIX-002` (`Migration 010` + `review-context:v2`)**: Adds nullable `review_context_revision` and `review_context_algorithm` on `task_run_evidence`. Historical exact replays (including pre-010 `NULL` 8-field payloads) run before freshness checks (`200` without inventing historical proofs). New `managed-local-verified` publications require both `checkpointRevision` (`full-v2`) and `reviewContextRevision` + `reviewContextAlgorithm: "review-context:v2"` validated atomically under `lockProjectGraph` (`400 REVIEW_CONTEXT_REQUIRED`, `409 UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM`, `409 STALE_GRAPH_CHECKPOINT`, `409 STALE_REVIEW_CONTEXT`). Advertises `reviewContextAlgorithm: "review-context:v2"` in `GET /framer/v1/capabilities`.
 
+## 001–012 integration decision
+
+_Recorded on `main` 2026-12-05 (PR #1). Since then migration 013 (ADR-011) and 014 (folders and chat notes) have been implemented._
+
+The numbered SQL files and v1 OpenAPI contract supersede the proposed migration numbers above. Migration 010 adds atomic review-context freshness, 011 adds scoped conversations and provenance, and 012 adds decision lifecycle. Task-creation and conversation replay bind the original payload under the scoped idempotency contract. Conversation excerpts are untrusted and excluded from the authoritative review digest. Migration 013 is deferred. Local integration requires separate approval from owner migration, service cutover and publication.
+
 ## ADR-019: Obsidian-Inspired Engineering Workspace Shell & Graph Rendering Architecture (Checkpoint 1 Proposal)
 Status: Proposed — Isolated Preview Verified Pending Owner Visual Approval (Existing `/framer/graph` Preserved)
 - **Live Blank-Graph Diagnosis (Non-Mutating)**:

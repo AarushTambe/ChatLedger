@@ -149,6 +149,7 @@ test("authenticated live context, graph and scoped task changes through the loca
       await page.getByRole("status").filter({ hasText: "25 nodes" }).waitFor();
       const loadMs = performance.now() - started;
       assert.equal(await page.locator("#rows tr").count(), 25);
+      await page.getByRole("button", { name: "3D Explorer", exact: true }).click();
       const bounds = await page.locator("#map").boundingBox();
       assert.ok(bounds && bounds.width > 0);
       const readCanvas = () => page.locator("#map").evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
@@ -156,9 +157,9 @@ test("authenticated live context, graph and scoped task changes through the loca
       await page.locator("#map").press("ArrowRight");
       assert.notEqual(await readCanvas(), before);
       await page.locator("#search").fill("Fixture root");
-      await page.getByRole("button", { name: "Jump" }).click();
+      await page.getByRole("button", { name: "Find", exact: true }).click();
       await page.locator("#inspector").filter({ hasText: "Source: project_nodes" }).waitFor();
-      await page.getByText("Node table", { exact: true }).click();
+      await page.locator("details").filter({ has: page.locator("#rows") }).locator("summary").click();
       await page.locator("#rows").getByRole("button", { name: "Task 1", exact: true }).click();
       await page.locator("#inspector").filter({ hasText: "Source: tasks" }).waitFor();
       assert.equal(await page.locator("#token").inputValue(), "");

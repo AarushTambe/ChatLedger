@@ -87,7 +87,8 @@
           "reasonCode": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
           "evidenceSha256": { "oneOf": [{ "$ref": "#/components/schemas/Sha256Hex" }, { "type": "null" }], "description": "Required to verify a checkpoint-handoff. A project-worker is verified only by an existing managed-local-verified run-evidence row whose runId equals attemptId; if given it must equal that row's artifactSha256." }
         }
-      }
+      },
+      "DecisionStatus": { "type": "string", "enum": ["unknown", "proposed", "accepted", "superseded"] }
     }
   },
   "paths": {

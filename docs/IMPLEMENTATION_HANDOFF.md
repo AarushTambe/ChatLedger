@@ -1,5 +1,15 @@
 # ChatLedger — Implementation Handoff & Architectural Review Package
 
+## 001–012 integration candidate
+
+The candidate pairs API v1, graph algorithm `full-v2` and `review-context:v2` with the Framer assisted client. It contains migrations 010–012, scoped conversation delivery and retrieval, freshness-bound evidence, transactional idempotency and the graph UI. It uses the current default branch as its base. Staged cutover copies, private owner data and deployment configuration remain outside this source candidate.
+
+The disposable harness exercises the populated 009 → 012 upgrade, duplicate preflight, concurrent evidence and task idempotency, and API compatibility. Live owner migration and publication remain separately approved operations. Migration 013 stays deferred.
+
+API TypeScript checking and graph JavaScript syntax checking passed. Disposable verification passed the incremental upgrade, consumer contract, scoped observations and links, and evidence concurrency. The combined suite exposed a graph asset 404 from an installation inside a hidden directory. The route now serves the two fixed filenames from their explicit public root. The targeted disposable rerun passed live graph and context, workspace API, backup and restoration, and all readiness cases.
+
+The exact paired Framer build initialized and linked a fresh repository. Disposable PostgreSQL returned one scoped conversation after exact replay, denied an unauthenticated read, and served the stored excerpt to a separate authenticated MCP process. The verified scope ends at disposable operation.
+
 Date: 2026-12-03 | Branch: `main` (`antigravity-dev` at same commit) | Base Commit: `f0c4282` (`feat:node updates, moves, bounded tree queries, task dependencies`)
 
 ---

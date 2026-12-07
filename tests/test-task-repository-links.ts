@@ -132,7 +132,7 @@ test("task repository links enforce scoped immutable evidence and compare bounde
       await page.locator("#token").fill(token);
       await page.getByRole("button", { name: "Load project" }).click();
       await page.locator("#status").filter({ hasText: "1 explicit links" }).waitFor();
-      await page.getByText("Node table", { exact: true }).click();
+      await page.locator("details").filter({ has: page.locator("#rows") }).locator("summary").click();
       await page.locator("#rows").getByRole("button", { name: "index.ts", exact: true }).click();
       await page.locator("#inspector").filter({ hasText: "affects" }).waitFor();
       await page.locator("#inspector").filter({ hasText: "Link source: " + first.id }).waitFor();

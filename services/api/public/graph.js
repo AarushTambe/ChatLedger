@@ -502,7 +502,7 @@ function showTaskContext(ctx) {
   }
   if (Array.isArray(ctx.repositoryLinks) && ctx.repositoryLinks.length) {
     rows.push({
-      text: `Repository links (observed):${ctx.repositoryLinks.map((l) => `${l.nodeId} @ ${l.sourceRevision.slice(0, 12)}`).join(", ")}`,
+      text: `Repository links (observed): ${ctx.repositoryLinks.map((l) => `${l.nodeId} @ ${l.sourceRevision.slice(0, 12)}`).join(", ")}`,
     });
   }
   const omittedSections = Object.entries(ctx.omissions ?? {})
