@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { loadConfig, type Config } from "../services/mcp/src/client";
+import { createMcpServer, fit, idempotencyKey } from "../services/mcp/src/server";
+
+const TOKEN = randomBytes(32).toString("base64url");
+const FAKE_DB_URL = "postgresql://fixture:" + randomBytes(16).toString("hex") + "@127.0.0.1:1/postgres";
+const ORIGIN = "http://127.0.0.1:45678";
+const home = mkdtempSync(path.join(tmpdir(), "chatledger-mcp-unit-"));
+test.after(() => rmSync(home, { recursive: true, force: true }));
+const cfg: Config = { origin: ORIGIN, token: TOKEN, home };
+const P = randomUUID();
+const T = randomUUID();
+
+type Route = (url: URL, init: RequestInit) => Response | Promise<Response>;
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+const healthy: Route = (url) => {
+  if (url.pathname.endsWith("/readiness")) return json(200, { schemaVersion: 1, ready: true, missingMigrations: [] });
+  if (url.pathname.endsWith("/capabilities")) {
+    return json(200, { features: { tasks: true, decisions: true, conversations: true, search: true, executionAttempts: true } });
+  }
+  return json(500, { error: "unrouted" });
+};
+
+const calls: { url: URL; init: RequestInit }[] = [];
+const captured: string[] = [];
+function mockFetch(route: Route) {
+  calls.length = 0;
+  globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
+    const url = new URL(String(input));
+    // Guard: tests must never reach a real ChatLedger (owner services run on 3002/3003).
+    assert.equal(url.origin, ORIGIN);
+    calls.push({ url, init });
+    const special = await route(url, init);
+    return special.status === 500 && (await special.clone().json()).error === "unrouted" ? healthy(url, init) : special;
+  }) as typeof fetch;
+}
+
+async function call(name: string, args: Record<string, unknown>, config = cfg, pin?: string) {
+  const { callTool } = createMcpServer(config, pin);
+  const result = await callTool(name, args);
+  const text = result.content[0].text;
+  captured.push(text);
+  return { text, isError: Boolean((result as { isError?: boolean }).isError) };
+}
+
+const unrouted = () => json(500, { error: "unrouted" });
+const writes: string[] = [];
+const originalStdout = process.stdout.write.bind(process.stdout);
+const originalStderr = process.stderr.write.bind(process.stderr);
+test.before(() => {
+  process.env.DATABASE_URL ??= FAKE_DB_URL;
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    writes.push(String(chunk));
+    return (originalStdout as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    writes.push(String(chunk));
+    return (originalStderr as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+});
+
+test("schemas reject unknown fields, bad UUIDs and oversized strings without calling the API", async () => {
+  mockFetch(unrouted);
+  const cases: [string, Record<string, unknown>, RegExp][] = [
+    ["list_tasks", { project_id: P, extra: 1 }, /^Invalid input: extra: unknown field$/],
+    ["task_context", { project_id: "not-a-uuid", task_id: T }, /^Invalid input: project_id: must be a lowercase UUID$/],
+    ["task_context", { project_id: P, task_id: T.toUpperCase() }, /^Invalid input: task_id: must be a lowercase UUID$/],
+    ["create_task", { project_id: P, title: "x".repeat(241) }, /^Invalid input: title: must be at most 240 characters$/],
+    ["create_task", { project_id: P, title: "   " }, /^Invalid input: title: must not be empty$/],
+    ["search", { project_id: P, query: "q".repeat(201) }, /^Invalid input: query: must be at most 200 characters$/],
+    ["set_task_status", { project_id: P, task_id: T, status: "Finished", expected_version: 1 }, /^Invalid input: status: must be one of/],
+    ["set_task_status", { project_id: P, task_id: T, status: "Done", expected_version: 0 }, /^Invalid input: expected_version: must be >= 1$/],
+    ["set_task_status", { project_id: P, task_id: T, status: "Done" }, /^Invalid input: expected_version: required$/],
+    ["record_decision", { project_id: P, title: "t", operation_key: "short" }, /^Invalid input: operation_key: has an invalid format$/],
+    ["list_tasks", {}, /^Invalid input: project_id: required$/],
+    ["create_project", { name: "n".repeat(161) }, /^Invalid input: name: must be at most 160 characters$/],
+    ["record_decision", { project_id: P, title: "t", status: "superseded" }, /^Invalid input: status: must be one of proposed, accepted$/],
+  ];
+  for (const [name, args, expected] of cases) {
+    const result = await call(name, args);
+    assert.ok(result.isError, name);
+    assert.match(result.text, expected);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("every error condition produces its one-line message", async () => {
+  const cases: [string, Route, string, Record<string, unknown>, RegExp][] = [
+    ["unreachable", () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }); },
+      "list_projects", {}, new RegExp(`^ChatLedger API not reachable at ${ORIGIN}\\. Start it with: npm run dev:api$`)],
+    ["401", () => json(401, { error: "Authentication required." }),
+      "list_projects", {}, /^ChatLedger rejected the token\. Set CHATLEDGER_LOCAL_TOKEN to the value in .+\.env\.$/],
+    ["403", () => json(403, { error: "Direct IPv4 loopback access is required." }),
+      "list_projects", {}, /^ChatLedger only accepts direct loopback calls; use http:\/\/127\.0\.0\.1:45678\.$/],
+    ["not ready", (u) => u.pathname.endsWith("/readiness")
+      ? json(503, { schemaVersion: 1, ready: false, code: "MIGRATIONS_MISSING", missingMigrations: ["012_a", "013_b"] }) : unrouted(),
+      "list_projects", {}, /^ChatLedger database is missing migrations: 012_a, 013_b\. Run: npm run db:migrate$/],
+    ["404 task", (u) => u.pathname.includes("/context") ? json(404, { error: "Task not found." }) : unrouted(),
+      "task_context", { project_id: P, task_id: T }, /^Task not found in this project\.$/],
+    ["404 project", (u) => u.pathname.includes("/tasks") ? json(404, { error: "Project not found." }) : unrouted(),
+      "list_tasks", { project_id: P }, /^Project not found\.$/],
+    ["409 version", (u, init) => init.method === "PATCH"
+      ? json(409, { error: "Task version conflict: reload the task before updating it." })
+      : u.pathname.endsWith(`/tasks/${T}`) ? json(200, { task: { id: T, version: 7 } }) : unrouted(),
+      "set_task_status", { project_id: P, task_id: T, status: "Done", expected_version: 3 },
+      /^Task changed \(now version 7\)\. Call task_context and retry with expected_version 7\.$/],
+    ["409 key", (_u, init) => init.method === "POST" ? json(409, { error: "Idempotency-Key conflict." }) : unrouted(),
+      "record_decision", { project_id: P, title: "t", operation_key: "k".repeat(20) },
+      /^This operation_key was already used with different arguments\.$/],
+    ["400", (_u, init) => init.method === "POST" ? json(400, { error: "Non-empty task title (<=240 chars) is required." }) : unrouted(),
+      "create_task", { project_id: P, title: "ok" }, /^Invalid input: request: Non-empty task title/],
+    ["503 busy", (_u, init) => init.method === "POST" ? json(503, { error: "Project graph is busy; retry shortly." }) : unrouted(),
+      "create_task", { project_id: P, title: "ok" }, /^ChatLedger is busy; retry shortly\.$/],
+  ];
+  for (const [label, route, name, args, expected] of cases) {
+    mockFetch(route);
+    const result = await call(name, args);
+    assert.ok(result.isError, label);
+    assert.match(result.text, expected, label);
+    assert.ok(!result.text.includes("\n"), `${label} is one line`);
+  }
+});
+
+test("503 is retried once for reads and keyed writes, never for 4xx", async () => {
+  let posts = 0;
+  mockFetch((_u, init) => {
+    if (init.method !== "POST") return unrouted();
+    posts++;
+    return posts === 1 ? json(503, { error: "busy" }) : json(201, { task: { id: T, title: "ok", status: "Open", priority: "medium", version: 1 } });
+  });
+  const ok = await call("create_task", { project_id: P, title: "ok" });
+  assert.ok(!ok.isError);
+  assert.equal(posts, 2);
+  let gets = 0;
+  mockFetch((u) => u.pathname.includes("/tasks") ? (gets++, json(400, { error: "bad" })) : unrouted());
+  await call("list_tasks", { project_id: P });
+  assert.equal(gets, 1);
+});
+
+test("idempotency keys are deterministic, distinct per arguments and well-formed", async () => {
+  const a = idempotencyKey("create_task", { project_id: P, title: "x", priority: "low" });
+  const b = idempotencyKey("create_task", { priority: "low", title: "x", project_id: P });
+  const c = idempotencyKey("create_task", { project_id: P, title: "y", priority: "low" });
+  const d = idempotencyKey("record_decision", { project_id: P, title: "x", priority: "low" });
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.notEqual(a, d);
+  for (const key of [a, c, d]) assert.match(key, /^[A-Za-z0-9_-]{16,128}$/);
+
+  const sent: string[] = [];
+  mockFetch((_u, init) => {
+    if (init.method !== "POST") return unrouted();
+    sent.push((init.headers as Record<string, string>)["Idempotency-Key"]);
+    return json(201, { task: { id: T, title: "x", status: "Open", priority: "low", version: 1 } });
+  });
+  await call("create_task", { project_id: P, title: "x", priority: "low" });
+  await call("create_task", { project_id: P, title: "x", priority: "low" });
+  await call("create_task", { project_id: P, title: "x", priority: "low", operation_key: "my-own-key-123456" });
+  assert.deepEqual(sent, [a, a, "my-own-key-123456"]);
+});
+
+test("record_decision is stored as proposed unless the caller says accepted", async () => {
+  const bodies: { status: string }[] = [];
+  mockFetch((_u, init) => {
+    if (init.method !== "POST") return unrouted();
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    return json(201, { decision: { id: T, title: body.title, status: body.status, taskId: null } });
+  });
+  await call("record_decision", { project_id: P, title: "a" });
+  await call("record_decision", { project_id: P, title: "b", status: "accepted" });
+  assert.deepEqual(bodies.map((b) => b.status), ["proposed", "accepted"]);
+});
+
+test("results over 16 KiB are truncated with next_offset or next_cursor", async () => {
+  const items = Array.from({ length: 20 }, (_, i) => ({ id: randomUUID(), title: "t".repeat(240) + i, status: "Open", priority: "low", version: 1, description: "d".repeat(4000) }));
+  mockFetch((u) => u.pathname.endsWith("/tasks") ? json(200, { items, total: 100, nextOffset: 60 }) : unrouted());
+  const small = await call("list_tasks", { project_id: P, offset: 40 });
+  assert.ok(!small.isError);
+  assert.ok(!JSON.parse(small.text).truncated, "compact task fields keep 20 tasks under the cap");
+
+  const big = { items: Array.from({ length: 30 }, (_, i) => ({ id: i, snippet: "s".repeat(1000) })), next_offset: 70 };
+  const trimmed = JSON.parse(fit(big, 40));
+  assert.equal(trimmed.truncated, true);
+  assert.equal(trimmed.next_offset, 40 + trimmed.items.length);
+  assert.ok(Buffer.byteLength(fit(big, 40)) <= 16 * 1024);
+  const cursorPage = JSON.parse(fit({ items: big.items, next_cursor: "abc" }));
+  assert.equal(cursorPage.truncated, true);
+  assert.equal(cursorPage.next_cursor, "abc");
+  const blob = JSON.parse(fit({ huge: "x".repeat(20000) }));
+  assert.equal(blob.truncated, true);
+});
+
+test("non-loopback origins are rejected before any request", async () => {
+  mockFetch(unrouted);
+  for (const origin of ["http://localhost:3002", "https://127.0.0.1:3002", "http://10.0.0.5:3002", "http://127.0.0.1:3002/x", "http://127.0.0.1:0", "http://127.0.0.1.evil:3002"]) {
+    const config = loadConfig({ CHATLEDGER_HOME: home, CHATLEDGER_ORIGIN: origin, CHATLEDGER_LOCAL_TOKEN: TOKEN });
+    assert.match(config.error ?? "", /must be http:\/\/127\.0\.0\.1:<port>/, origin);
+    const result = await call("list_projects", {}, config);
+    assert.ok(result.isError);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test(".env fallback reads only the origin and token keys", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "chatledger-mcp-env-"));
+  writeFileSync(path.join(dir, ".env"), `DATABASE_URL=${FAKE_DB_URL}\nCHATLEDGER_LOCAL_TOKEN="${TOKEN}"\nCHATLEDGER_ORIGIN=http://127.0.0.1:45678\n`);
+  const config = loadConfig({ CHATLEDGER_HOME: dir });
+  assert.deepEqual(Object.keys(config).sort(), ["home", "origin", "token"]);
+  assert.equal(config.token, TOKEN);
+  assert.equal(config.origin, ORIGIN);
+  assert.ok(!JSON.stringify(config).includes(FAKE_DB_URL));
+  writeFileSync(path.join(dir, ".env"), `PORT=4567
+CHATLEDGER_LOCAL_TOKEN=${TOKEN}
+`);
+  assert.equal(loadConfig({ CHATLEDGER_HOME: dir }).origin, "http://127.0.0.1:4567");
+  rmSync(dir, { recursive: true, force: true });
+  const empty = loadConfig({ CHATLEDGER_HOME: home });
+  assert.match(empty.error ?? "", /^ChatLedger token not found/);
+});
+
+test("pinned servers refuse project_id", async () => {
+  mockFetch(unrouted);
+  const result = await call("list_tasks", { project_id: randomUUID() }, cfg, P);
+  assert.ok(result.isError);
+  assert.match(result.text, /pinned to project/);
+  assert.equal(calls.length, 0);
+});
+
+test("no secret appears in any result, stdout or stderr", () => {
+  process.stdout.write = originalStdout;
+  process.stderr.write = originalStderr;
+  const all = captured.join("\n") + writes.join("");
+  assert.ok(captured.length > 20);
+  for (const secret of [TOKEN, FAKE_DB_URL, process.env.DATABASE_URL!]) assert.ok(!all.includes(secret));
+});

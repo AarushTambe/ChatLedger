@@ -12,12 +12,15 @@
     "test:all": "node tests/verify-disposable.cjs",
     "dev:api": "tsx services/api/src/dev.ts",
     "export:context": "tsx services/api/src/export-context-snapshot.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "mcp": "tsx services/mcp/src/server.ts",
+    "mcp:setup": "tsx services/mcp/src/setup.ts"
   },
   "engines": {
     "node": ">=22 <25"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "dotenv": "^18.0.9",
     "express": "^5.3.0",
     "pg": "^8.23.1"

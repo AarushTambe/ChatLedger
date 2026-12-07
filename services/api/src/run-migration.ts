@@ -221,8 +221,25 @@ const isMain =
   process.argv[1] &&
   resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
+// Creates the configured local owner (never updates it) so /framer/v1 and the MCP server work on a fresh database.
+async function ensureLocalOwner() {
+  const email = process.env.CHATLEDGER_OWNER_EMAIL;
+  const name = process.env.CHATLEDGER_OWNER_NAME;
+  if (!email || !name) return;
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  try {
+    const result = await pool.query(
+      "INSERT INTO users (email, display_name) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING",
+      [email, name],
+    );
+    if (result.rowCount) console.log("Created the local owner record.");
+  } finally {
+    await pool.end();
+  }
+}
+
 if (isMain) {
-  runMigration().catch((error: unknown) => {
+  runMigration().then(ensureLocalOwner).catch((error: unknown) => {
     console.error("Migration failed:", error);
     process.exitCode = 1;
   });

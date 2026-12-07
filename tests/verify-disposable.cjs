@@ -17,6 +17,7 @@ const readinessOnly = process.argv[2] === "--schema-readiness-only";
 const frontendOnly = process.argv[2] === "--frontend-only";
 const idempotencyOnly = process.argv[2] === "--task-idempotency-only";
 const attemptsOnly = process.argv[2] === "--execution-attempts-only";
+const mcpOnly = process.argv[2] === "--mcp-only";
 for (const key of Object.keys(env)) {
   if (/^(PG|DATABASE_URL$|CHATLEDGER_(?!TEST_)|NODE_OPTIONS$|FRAMER_TEST_)/i.test(key)) delete env[key];
 }
@@ -80,6 +81,11 @@ async function verify() {
       run(node, ["--import", "tsx", "--test", "tests/test-execution-attempts.ts"]);
       return;
     }
+    if (mcpOnly) {
+      run(node, ["--import", "tsx", "--test", "tests/test-mcp-unit.ts"]);
+      run(node, ["--import", "tsx", "--test", "tests/test-mcp-e2e.ts"]);
+      return;
+    }
     if (evidenceOnly) {
       run(node, ["--import", "tsx", "--test", "tests/test-task-run-evidence.ts"]);
       return;
@@ -105,6 +111,8 @@ async function verify() {
     run(node, ["--import", "tsx", "--test", "tests/test-dec04-intelligence.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-migrations-010-012.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/framer-consumer-smoke.ts"]);
+    run(node, ["--import", "tsx", "--test", "tests/test-mcp-unit.ts"]);
+    run(node, ["--import", "tsx", "--test", "tests/test-mcp-e2e.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-live-context.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-frontend-qualification.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-product-maturity.ts"]);

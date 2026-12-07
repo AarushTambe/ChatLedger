@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["services/api/src", "tests/**/*.ts"]
+  "include": ["services/api/src", "services/mcp/src", "tests/**/*.ts"]
 }
