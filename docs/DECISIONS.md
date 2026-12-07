@@ -182,6 +182,10 @@ Status: Proposed — Isolated Preview Verified Pending Owner Visual Approval (Ex
     - **Decision**: Retain the custom High-DPI Canvas 2D Force Engine (with sector-seeded subsystem cohesion centroids, translucent cluster halos, curved multi-edge routing, edge relation badges, and multi-line focus pills), XMind-style SVG Mind Map (branch colors, wrapped 256px cards, explicit `visual group` distinction, cross-link arcs), and Stratified 3D Architectural Explorer (3 perspective tier planes, elevation drop-stems, radial spherical nodes, yaw/pitch HUD & pixel picking). Zero external npm dependencies added.
 - **Checkpoint Boundary**: Isolated preview lives at `/framer/preview` (`services/api/public/preview/*`) driven by `tests/run-obsidian-preview.ts` against a disposable PostgreSQL 18 cluster (`DEMO`-badged vaults). Production `/framer/graph` remains untouched pending explicit owner approval.
 
+## ADR-020: Verification Checks and Artifact References (Migration 014)
+Status: **Proposed (2026-12-07)**: needs owner approval and Framer agreement; no schema or route written. Full text: `docs/proposals/ADR-020-verification-checks-and-artifact-references.md`.
+Records Framer's actual per-attempt checks (phase, outcome `passed | failed | not-run`, revision, diagnostic codes) and content-addressed artifact references (sha256, size, role, optional media type) on the terminal attempt transition. Defers per-test-case results until a Framer runner produces them.
+
 ## CL-CLAUDE-001 | Read-only integration scope
 
 Use the existing Framer stdio MCP transport and ChatLedger GET contracts with a saved workspace association and a project pin. Claude Code remains a replaceable client. The operator explicitly opts into sending that project's bounded context to the configured provider. Maintain a separate bearer for ChatLedger. Retain the existing publication, provenance and canonical-status approval gates. This checkpoint introduces no server endpoints or migrations.
