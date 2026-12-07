@@ -91,6 +91,7 @@ export default function Home() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
+  const [authFailed, setAuthFailed] = useState(false);
   const [toast, setToast] = useState("");
   const [projectName, setProjectName] = useState("");
   const [projectDescription, setProjectDescription] = useState("");
@@ -115,10 +116,18 @@ export default function Home() {
       setProjects(projectData.projects);
       setTasks(taskData.tasks);
       setLoadFailed(false);
+      setAuthFailed(false);
     } catch (err) {
+      const denied =
+        err instanceof RequestError && (err.status === 401 || err.status === 403);
       setLoadFailed(true);
+      setAuthFailed(denied);
       setError(
-        err instanceof Error ? err.message : "Unable to load your workspace.",
+        denied
+          ? "The local API rejected this app. Check CHATLEDGER_LOCAL_TOKEN in the repo .env, then restart the web server."
+          : err instanceof Error
+            ? err.message
+            : "Unable to load your workspace.",
       );
     } finally {
       setLoading(false);
@@ -224,7 +233,7 @@ export default function Home() {
     setError("");
 
     try {
-      await request<{ task: Task }>("/api/tasks", {
+      const data = await request<{ task: Task }>("/api/tasks", {
         method: "POST",
         body: JSON.stringify({
           title: taskTitle.trim(),
@@ -234,7 +243,8 @@ export default function Home() {
         }),
       });
 
-      await loadWorkspace();
+      // Newest first, matching the server's list order: no reload round trip.
+      setTasks((current) => [data.task, ...current]);
       setTaskTitle("");
       setTaskDescription("");
       setTaskPriority("medium");
@@ -252,9 +262,13 @@ export default function Home() {
   async function changeStatus(task: Task, status: TaskStatus) {
     setError("");
     setPendingTaskId(task.id);
+    // Show the new status at once; the server's answer replaces it, a failure reloads.
+    setTasks((current) =>
+      current.map((item) => (item.id === task.id ? { ...item, status } : item)),
+    );
 
     try {
-      await request<{ task: Task }>(`/api/tasks/${task.id}/status`, {
+      const data = await request<{ task: Task }>(`/api/tasks/${task.id}/status`, {
         method: "PATCH",
         body: JSON.stringify({
           expectedVersion: task.version,
@@ -262,7 +276,9 @@ export default function Home() {
         }),
       });
 
-      await loadWorkspace();
+      setTasks((current) =>
+        current.map((item) => (item.id === task.id ? data.task : item)),
+      );
       setToast(`Status set to ${status}`);
     } catch (err) {
       setError(
@@ -379,7 +395,11 @@ export default function Home() {
 
         <div className="sidebar-bottom">
           <span className={`connection-dot ${loadFailed ? "offline" : ""}`} />
-          {loadFailed ? "Can't reach local server" : "Saved on this computer"}
+          {authFailed
+            ? "Local API rejected access"
+            : loadFailed
+              ? "Can't reach local server"
+              : "Saved on this computer"}
         </div>
       </aside>
 

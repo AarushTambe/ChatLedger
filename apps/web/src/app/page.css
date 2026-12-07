@@ -19,13 +19,14 @@
   --radius-panel: 10px;
   --shadow-raised: 0 1px 2px rgb(29 35 32 / 6%), 0 6px 18px rgb(29 35 32 / 8%);
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --press: scale(0.97);
 }
 
 body {
   background: var(--paper);
   color: var(--graphite);
   font-family: var(--font-ui), system-ui, sans-serif;
-  font-size: 14px;
+  font-size: 0.875rem; /* rem, so the reader's text-size setting scales the page */
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
 }
@@ -129,7 +130,10 @@ select:disabled {
   background: transparent;
   color: #c9d2cc;
   text-align: left;
-  transition: background 120ms var(--ease), color 120ms var(--ease);
+  transition:
+    background 120ms var(--ease),
+    color 120ms var(--ease),
+    transform 100ms ease-out;
 }
 
 .nav-item:hover {
@@ -139,6 +143,7 @@ select:disabled {
 
 .nav-item:active {
   background: #333c37;
+  transform: scale(0.985);
 }
 
 .nav-item.active {
@@ -200,6 +205,8 @@ select:disabled {
   padding: 10px;
   border-radius: var(--radius-panel);
   background: var(--graphite-2);
+  transform-origin: top;
+  animation: reveal 160ms var(--ease);
 }
 
 .sidebar-form input {
@@ -264,7 +271,7 @@ select:disabled {
   transition:
     background 120ms var(--ease),
     border-color 120ms var(--ease),
-    transform 80ms var(--ease);
+    transform 100ms ease-out;
 }
 
 .primary-button {
@@ -290,7 +297,7 @@ select:disabled {
 
 .primary-button:active:not(:disabled),
 .secondary-button:active:not(:disabled) {
-  transform: translateY(1px);
+  transform: var(--press);
 }
 
 .primary-button:disabled,
@@ -299,12 +306,17 @@ select:disabled {
 }
 
 .text-button {
+  transition: transform 100ms ease-out;
   padding: 2px 0;
   border: 0;
   background: none;
   color: var(--green);
   font-size: 13px;
   font-weight: 600;
+}
+
+.text-button:active {
+  transform: var(--press);
 }
 
 .text-button:hover {
@@ -338,8 +350,8 @@ select:disabled {
 }
 
 .page-heading h1 {
-  font-size: 28px;
-  line-height: 1.2;
+  font-size: 1.75rem;
+  line-height: 1.15;
   font-weight: 700;
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
@@ -544,13 +556,20 @@ select:disabled {
   margin-top: 12px;
   padding: 12px 6px 4px;
   border-top: 1px solid var(--ruling-soft);
+  transform-origin: top; /* grows out of the toggle that opened it */
   animation: reveal 160ms var(--ease);
 }
 
 @keyframes reveal {
   from {
     opacity: 0;
-    transform: translateY(-4px);
+    transform: translateY(-4px) scaleY(0.98);
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
   }
 }
 
@@ -609,8 +628,9 @@ select:disabled {
   background: rgb(255 255 255 / 60%);
 }
 
+/* The new status already shows; this only says the save is in flight. */
 .task-row.pending {
-  opacity: 0.55;
+  opacity: 0.8;
 }
 
 .task-status-mark {
@@ -625,6 +645,9 @@ select:disabled {
   color: #fff;
   font-size: 11px;
   font-weight: 700;
+  transition:
+    background 160ms var(--ease),
+    border-color 160ms var(--ease);
 }
 
 .task-status-mark.tone-open {
@@ -679,6 +702,7 @@ select:disabled {
   margin-top: 8px;
   color: var(--muted);
   font-size: 12px;
+  letter-spacing: 0.01em;
 }
 
 .task-project {
@@ -727,7 +751,10 @@ select:disabled {
     var(--surface);
   font-size: 13px;
   font-weight: 600;
-  transition: border-color 120ms var(--ease);
+  transition:
+    border-color 120ms var(--ease),
+    background-color 160ms var(--ease),
+    color 160ms var(--ease);
 }
 
 .status-select:hover:not(:disabled) {
@@ -825,9 +852,11 @@ select:disabled {
   border-radius: var(--radius-panel);
   background: var(--graphite);
   color: #fff;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   box-shadow: var(--shadow-raised);
-  animation: toast-in 200ms var(--ease);
+  transform-origin: bottom right;
+  animation: toast-in 240ms var(--ease);
 }
 
 .toast::before {
@@ -836,10 +865,12 @@ select:disabled {
   color: #7fd1a8;
 }
 
+/* Materialize: the surface sharpens and settles in, not a flat fade. */
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    filter: blur(6px);
+    transform: translateY(8px) scale(0.96);
   }
 }
 
@@ -924,12 +955,44 @@ select:disabled {
   }
 }
 
+/* Reduced motion keeps gentle fades, drops movement. */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 1ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important;
+  .task-details,
+  .sidebar-form,
+  .toast {
+    animation: fade 150ms ease;
+  }
+
+  .spin,
+  .skeleton-line {
+    animation: none;
+  }
+
+  .balance-segment,
+  .chevron {
+    transition: none;
+  }
+
+  .nav-item:active,
+  .text-button:active,
+  .primary-button:active:not(:disabled),
+  .secondary-button:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --muted: #3f4944;
+    --ruling: #9aa8a0;
+    --sidebar-muted: #c3ccc6;
+  }
+
+  .task-form,
+  .secondary-button,
+  .status-select,
+  .field textarea,
+  .field select {
+    border-color: var(--graphite);
   }
 }
