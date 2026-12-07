@@ -54,6 +54,8 @@ taskRunEvidenceRouter.post("/", express.json({ limit: "2kb", inflate: false }), 
       res.status(409).json({ error: "Project graph has changed since checkpoint.", code: "STALE_GRAPH_CHECKPOINT" });
     } else if (result.state === "stale_review_context") {
       res.status(409).json({ error: "Reviewed task context has changed since review.", code: "STALE_REVIEW_CONTEXT" });
+    } else if (result.state === "attempt_not_running") {
+      res.status(409).json({ error: "The execution attempt for this run is no longer running.", code: "ATTEMPT_NOT_RUNNING" });
     } else if (result.state === "busy") {
       res.status(503).json({ error: "Project graph is busy; retry shortly." });
     } else res.json(result.receipt);

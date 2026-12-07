@@ -21,8 +21,8 @@ interface ActivityRow {
 
 export const activityRouter = express.Router({ mergeParams: true });
 
-activityRouter.get<"/activity", { id?: string }>("/activity", async (req, res) => {
-  const projectId = evidenceUuid(req.params.id);
+activityRouter.get("/activity", async (req, res) => {
+  const projectId = evidenceUuid((req.params as { id?: string }).id); // :id comes from the parent route via mergeParams
   if (!projectId) {
     res.status(400).json({ error: "Valid project UUID is required." });
     return;
@@ -85,8 +85,8 @@ activityRouter.get<"/activity", { id?: string }>("/activity", async (req, res) =
   }
 });
 
-activityRouter.post<"/tasks/:taskId/milestones", { id?: string; taskId: string }>("/tasks/:taskId/milestones", express.json({ limit: "2kb", inflate: false }), async (req, res) => {
-  const projectId = evidenceUuid(req.params.id);
+activityRouter.post("/tasks/:taskId/milestones", express.json({ limit: "2kb", inflate: false }), async (req, res) => {
+  const projectId = evidenceUuid((req.params as { id?: string }).id); // :id comes from the parent route via mergeParams
   const taskId = evidenceUuid(req.params.taskId);
   const keyHeaders = req.headersDistinct["idempotency-key"];
   const key = keyHeaders?.length === 1 ? keyHeaders[0] : undefined;

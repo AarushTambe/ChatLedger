@@ -1,8 +1,8 @@
-import type { PoolClient } from "pg";
+import type { ClientBase, PoolClient } from "pg";
 import { pool } from "./db";
 
 export async function lockProjectGraph(
-  client: PoolClient,
+  client: ClientBase,
   ...projectIds: (string | null | undefined)[]
 ): Promise<void> {
   const unique = [...new Set(projectIds.filter((id): id is string => Boolean(id)))];

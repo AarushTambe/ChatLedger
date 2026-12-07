@@ -215,6 +215,21 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         ORDER BY created_at DESC, run_id ASC LIMIT 11`,
       [ownerId, projectId, taskId],
     );
+    const attemptsRes = await client.query<{
+      attempt_id: string;
+      role: string;
+      state: string;
+      attempt_number: number;
+      retry_of_attempt_id: string | null;
+      reason_code: string | null;
+      updated_at: Date;
+    }>(
+      `SELECT attempt_id, role, state, attempt_number, retry_of_attempt_id, reason_code, updated_at
+         FROM execution_attempts
+        WHERE user_id = $1 AND project_id = $2 AND task_id = $3
+        ORDER BY created_at DESC, attempt_id DESC LIMIT 6`,
+      [ownerId, projectId, taskId],
+    );
     const activityRes = await client.query<{ event_type: string; occurred_at: Date; payload: Record<string, unknown> }>(
       `SELECT event_type, occurred_at, payload
          FROM activity_events
@@ -345,6 +360,15 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
           : {}),
         createdAt: e.created_at.toISOString(),
       })),
+      recentAttempts: attemptsRes.rows.slice(0, 5).map((a) => ({
+        attemptId: a.attempt_id,
+        role: a.role,
+        state: a.state,
+        attemptNumber: a.attempt_number,
+        retryOfAttemptId: a.retry_of_attempt_id,
+        reasonCode: a.reason_code,
+        updatedAt: a.updated_at.toISOString(),
+      })),
       recentActivity: activityRes.rows.slice(0, 10).map((a) => ({
         eventType: a.event_type,
         occurredAt: a.occurred_at.toISOString(),
@@ -361,6 +385,7 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
         decisionsTruncated: decisionsRes.rows.length > 10,
         conversationsTruncated: conversationsRes.rows.length > 5,
         evidenceTruncated: evidenceRes.rows.length > 10,
+        attemptsTruncated: attemptsRes.rows.length > 5,
         activityTruncated: activityRes.rows.length > 10,
       },
     };
@@ -385,6 +410,8 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
       payload.omissions.decisionsTruncated = true;
       payload.omissions.repositoryLinksTruncated = true;
       payload.omissions.logicalNodesTruncated = true;
+      payload.recentAttempts = payload.recentAttempts.slice(0, 2);
+      payload.omissions.attemptsTruncated = true;
     }
     if (!fits()) {
       payload.task.description = clip(payload.task.description, 120).text;
@@ -394,6 +421,8 @@ export async function readTaskContext(ownerId: string, projectId: string, taskId
     if (!fits()) {
       payload.recentActivity = [];
       payload.decisions = [];
+      payload.recentAttempts = [];
+      payload.omissions.attemptsTruncated = true;
       payload.omissions.activityTruncated = true;
       payload.omissions.decisionsTruncated = true;
     }

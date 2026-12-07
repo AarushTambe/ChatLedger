@@ -54,6 +54,40 @@
           "reviewContextAlgorithm": { "type": "string", "enum": ["review-context:v2", "review-context:v1"] }
         }
       },
+      "DecisionStatus": { "type": "string", "enum": ["unknown", "proposed", "accepted", "superseded"] },
+      "AttemptAdmission": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attemptId", "repositoryId", "role", "sourceRevision", "profileSha256", "protectedInputsSha256", "approvalSha256"],
+        "properties": {
+          "attemptId": { "$ref": "#/components/schemas/Uuid" },
+          "repositoryId": { "$ref": "#/components/schemas/Uuid", "description": "Must have an observation in this project." },
+          "role": { "type": "string", "enum": ["project-worker", "checkpoint-handoff"] },
+          "sourceRevision": { "$ref": "#/components/schemas/Sha256Hex" },
+          "profileSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "protectedInputsSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "approvalSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "workflowId": { "oneOf": [{ "$ref": "#/components/schemas/Uuid" }, { "type": "null" }], "description": "Paired with workflowTaskId: both present or both absent." },
+          "workflowTaskId": { "oneOf": [{ "$ref": "#/components/schemas/Uuid" }, { "type": "null" }] },
+          "retryOfAttemptId": { "oneOf": [{ "$ref": "#/components/schemas/Uuid" }, { "type": "null" }], "description": "Same task, repository and workflow; predecessor must be failed or cancelled; one successor per predecessor." },
+          "prerequisites": {
+            "type": "array", "maxItems": 16, "description": "Verified attempts in the same project; fixed at admission.",
+            "items": { "type": "object", "additionalProperties": false, "required": ["taskId", "attemptId"],
+              "properties": { "taskId": { "$ref": "#/components/schemas/Uuid" }, "attemptId": { "$ref": "#/components/schemas/Uuid" } } }
+          }
+        }
+      },
+      "AttemptTransition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expectedVersion", "state"],
+        "properties": {
+          "expectedVersion": { "type": "integer", "minimum": 1 },
+          "state": { "type": "string", "enum": ["cleanup-required", "verified", "failed", "cancelled"], "description": "running -> verified | failed | cleanup-required | cancelled; cleanup-required -> failed | cancelled. Terminal states are final." },
+          "reasonCode": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+          "evidenceSha256": { "oneOf": [{ "$ref": "#/components/schemas/Sha256Hex" }, { "type": "null" }], "description": "Required to verify a checkpoint-handoff. A project-worker is verified only by an existing managed-local-verified run-evidence row whose runId equals attemptId; if given it must equal that row's artifactSha256." }
+        }
+      },
       "DecisionStatus": { "type": "string", "enum": ["unknown", "proposed", "accepted", "superseded"] }
     }
   },
@@ -168,7 +202,7 @@
           "200": { "description": "Committed receipt or exact historical replay" },
           "400": { "description": "Invalid payload or REVIEW_CONTEXT_REQUIRED on new managed publication" },
           "404": { "description": "Task or checkpoint not found" },
-          "409": { "description": "STALE_GRAPH_CHECKPOINT | STALE_REVIEW_CONTEXT | UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM | runId conflict" },
+          "409": { "description": "STALE_GRAPH_CHECKPOINT | STALE_REVIEW_CONTEXT | UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM | ATTEMPT_NOT_RUNNING | runId conflict" },
           "503": { "description": "Transient lock/statement timeout; retry with identical runId and payload" }
         }
       }
@@ -247,6 +281,39 @@
     },
     "/framer/v1/projects/{id}/repositories/{repositoryId}/reconciliation": {
       "get": { "summary": "Read-only paginated comparison of logical project_nodes vs observed repository files", "responses": { "200": { "description": "Reconciliation report" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/execution-attempts": {
+      "get": { "summary": "List execution attempts, newest first (keyset cursor, limit 1-50)", "responses": { "200": { "description": "{ items, nextCursor }" }, "400": { "description": "Invalid limit or cursor" }, "404": { "description": "Task not found in scope" } } },
+      "post": {
+        "summary": "Admit an execution attempt (ADR-011). Never changes task status/version or freshness digests.",
+        "parameters": [{ "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AttemptAdmission" } } } },
+        "responses": {
+          "201": { "description": "Immutable admission receipt (state running, version 1)" },
+          "200": { "description": "Exact replay of the same key and payload" },
+          "400": { "description": "Invalid payload or missing Idempotency-Key" },
+          "404": { "description": "Task, observed repository, retry predecessor or prerequisite not found in scope" },
+          "409": { "description": "ATTEMPT_CONFLICT | RETRY_PARENT_NOT_TERMINAL | RETRY_SCOPE_MISMATCH | RETRY_ALREADY_RECORDED | PREREQUISITE_NOT_VERIFIED" },
+          "503": { "description": "ATTEMPT_BUSY; retry the identical request" }
+        }
+      }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/execution-attempts/{attemptId}": {
+      "get": { "summary": "Read one attempt with prerequisites and transition receipts", "responses": { "200": { "description": "Attempt" }, "404": { "description": "Not found in scope" } } }
+    },
+    "/framer/v1/projects/{id}/tasks/{taskId}/execution-attempts/{attemptId}/transitions": {
+      "post": {
+        "summary": "Move an attempt to a new state under optimistic version control. Exact replay returns the original receipt even after later transitions.",
+        "parameters": [{ "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AttemptTransition" } } } },
+        "responses": {
+          "200": { "description": "Transition receipt or exact replay" },
+          "400": { "description": "Invalid payload or missing Idempotency-Key" },
+          "404": { "description": "Attempt not found in scope" },
+          "409": { "description": "ATTEMPT_CONFLICT | STALE_ATTEMPT_VERSION | INVALID_ATTEMPT_TRANSITION | VERIFICATION_EVIDENCE_REQUIRED" },
+          "503": { "description": "ATTEMPT_BUSY; retry the identical request" }
+        }
+      }
     },
     "/framer/v1/control/projects": { "get": { "summary": "Control UI keyset-paginated projects", "responses": { "200": { "description": "Page" } } } },
     "/framer/v1/control/projects/{projectId}/tasks": { "get": { "summary": "Control UI keyset-paginated tasks", "responses": { "200": { "description": "Page" } } } },

@@ -12,11 +12,13 @@ import { parseProjectSearchQuery, searchProjectKnowledge } from "./project-searc
 import { observationRouter } from "./repository-observations-router";
 import { taskRepositoryLinksRouter } from "./task-repository-links-router";
 import { taskRunEvidenceRouter } from "./task-run-evidence-router";
+import { executionAttemptsRouter } from "./execution-attempts-router";
 import { projectsRouter } from "./projects-router";
 import { nodesRouter } from "./nodes-router";
 import { tasksRouter } from "./tasks-router";
 import { decisionsRouter } from "./decisions-router";
 import { conversationsRouter } from "./conversations-router";
+import { conversationNotesRouter, foldersRouter } from "./folders-and-notes";
 import { activityRouter } from "./activity-router";
 import { controlRouter } from "./control-router";
 import { controlAssetsRouter } from "./control-assets";
@@ -70,6 +72,7 @@ app.get("/framer/v1/capabilities", (req, res) => {
       boundedContext: true,
       graphCheckpoints: true,
       runEvidence: true,
+      executionAttempts: true,
       reviewContextFreshness: true,
       search: true,
       activity: true,
@@ -99,11 +102,14 @@ app.use("/framer/v1/projects", projectsRouter);
 app.use("/framer/v1/projects/:id", nodesRouter);
 app.use("/framer/v1/projects/:id/tasks", tasksRouter);
 app.use("/framer/v1/projects/:id/decisions", decisionsRouter);
+app.use("/framer/v1", foldersRouter);
+app.use("/framer/v1/projects/:id/conversations", conversationNotesRouter);
 app.use("/framer/v1/projects/:id/conversations", conversationsRouter);
 app.use("/framer/v1/projects/:id", activityRouter);
 app.use("/framer/v1/projects/:id/repositories/:repositoryId/observations", observationRouter);
 app.use("/framer/v1/projects/:id/repositories/:repositoryId/task-links", taskRepositoryLinksRouter);
 app.use("/framer/v1/projects/:id/tasks/:taskId/run-evidence", taskRunEvidenceRouter);
+app.use("/framer/v1/projects/:id/tasks/:taskId/execution-attempts", executionAttemptsRouter);
 // Secure mode covers the legacy routes too, with strict loopback host binding.
 app.use("/api", requireDirectLoopback, (req, res, next) => {
   if (process.env.CHATLEDGER_LOCAL_TOKEN !== undefined) requireLocalToken(req, res, next);

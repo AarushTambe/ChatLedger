@@ -6,3 +6,8 @@ node_modules/
 dist/
 coverage/
 *.log
+
+# local tooling output
+repomix/
+repomix-output.xml
+.integration-candidate/

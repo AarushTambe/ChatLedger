@@ -73,7 +73,9 @@ export interface CreateTaskInput {
 export type CreateTaskIdempotentResult =
   | { state: "created" | "replayed"; task: Task }
   | { state: "conflict"; error: string }
-  | { state: "project_not_found" | "parent_not_found" | "busy" };
+  | { state: "project_not_found" }
+  | { state: "parent_not_found" }
+  | { state: "busy" };
 
 interface TaskCreatedReceiptPayload {
   idempotency_v?: unknown;

@@ -156,7 +156,6 @@ tasksRouter.post("/", express.json({ limit: "16kb", inflate: false }), async (re
       res.status(409).json({ error: outcome.error });
       return;
     }
-    if (!("task" in outcome)) throw new Error("Unexpected task creation outcome.");
     res.status(outcome.state === "replayed" ? 200 : 201).json({
       schemaVersion: 1,
       task: formatTask(outcome.task),

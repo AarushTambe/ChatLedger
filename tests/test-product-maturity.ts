@@ -108,7 +108,10 @@ test("Checkpoint F large-project latency and disposable pg_dump/pg_restore recov
     execFileSync("pg_restore", ["-d", restoreUrl.toString(), "--no-owner", "--no-privileges", dumpFile], { stdio: "pipe" });
 
     await restored.connect();
-    const readiness = await checkSchemaReadiness(restored);
+    // Readiness connects via DATABASE_URL, so aim it at the restored copy for this check.
+    const sourceUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = restoreUrl.toString();
+    const readiness = await checkSchemaReadiness().finally(() => { process.env.DATABASE_URL = sourceUrl; });
     assert.deepEqual(readiness, { schemaVersion: 1, ready: true, missingMigrations: [] });
 
     const restoredRev = await readFullProjectRevision(owner.id, project.id, restored as unknown as any);

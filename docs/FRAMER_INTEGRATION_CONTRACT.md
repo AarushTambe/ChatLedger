@@ -22,6 +22,7 @@ Date: 2026-12-03 | Machine-readable contract: `docs/openapi.v1.json` | Consumer 
 | **Context & Continuity** | `GET /projects/:id/context`, `GET /tasks/:taskId/context` (`<= 16 KiB` UTF-8 with `reviewContextRevision`, `omissions`, `blockers`, `recentEvidence`, bounded `recentConversations`) | Execution orchestration, worker leases, budgets & recovery policy |
 | **Graph & Checkpoints** | `GET /graph` (`80/40/160` bounded + `full-v2` revision), `GET /graph/path`, `POST/GET /checkpoints` | Pre-run checkpoint capture & scope reassessment |
 | **Evidence & Activity** | `POST/GET /run-evidence` (`review-context:v2` + `full-v2` atomic gate), `GET /activity`, `POST /tasks/:taskId/milestones` | Verification execution, SHA-256 digests & retry backoff |
+| **Execution Lineage (ADR-011, migration 013)** | `POST/GET /tasks/:taskId/execution-attempts`, `GET .../:attemptId`, `POST .../:attemptId/transitions` (durable attempt, retry chain, prerequisites, state receipts) | Scheduling, leases, fencing tokens, worker processes and cleanup; reports each fact to ChatLedger |
 
 ## 3. Authoritative Revisions (`full-v2` & `review-context:v2`) & Evidence Publication
 - **Task Creation Idempotency (`CL-FIX-001`)**:
@@ -40,7 +41,13 @@ Date: 2026-12-03 | Machine-readable contract: `docs/openapi.v1.json` | Consumer 
     - Stale `reviewContextRevision` -> `409 { code: "STALE_REVIEW_CONTEXT" }`.
     - On `409 STALE_*`, Framer must refresh context & checkpoint, reassess, re-verify independently, and allocate a new `runId`.
   - **Transient `503`** (`55P03`/`40P01`/`57014`): retry with bounded backoff using identical `runId` and payload.
-  - **Canonical invariant**: Evidence and milestone writes never alter `tasks.status` or `tasks.version`.
+  - **Attempt fence**: if `runId` matches a recorded execution attempt that is `cleanup-required`, `failed` or `cancelled`, new managed evidence returns `409 { code: "ATTEMPT_NOT_RUNNING" }`.
+  - **Canonical invariant**: Evidence, milestone and execution-attempt writes never alter `tasks.status` or `tasks.version`.
+- **Execution attempts (ADR-011)**: all requests require `Idempotency-Key` (16–128 `[A-Za-z0-9_-]`).
+  - `POST .../execution-attempts` with `{ attemptId, repositoryId, role, sourceRevision, profileSha256, protectedInputsSha256, approvalSha256, workflowId?, workflowTaskId?, retryOfAttemptId?, prerequisites?: [{ taskId, attemptId }] }` returns `201` with the immutable admission receipt, and `200` on an exact replay. `attemptId` must equal the managed evidence `runId` for that attempt.
+  - `POST .../execution-attempts/:attemptId/transitions` with `{ expectedVersion, state, reasonCode?, evidenceSha256? }` returns `200` with a receipt; an exact replay returns the original receipt even after later transitions. Allowed transitions: `running -> verified | failed | cleanup-required | cancelled`, `cleanup-required -> failed | cancelled`.
+  - A `project-worker` is `verified` only after its managed evidence has been accepted. Publish `run-evidence` first, then transition.
+  - Errors: `404` outside scope or for an unobserved repository; `409` with `code` in `ATTEMPT_CONFLICT`, `RETRY_PARENT_NOT_TERMINAL`, `RETRY_SCOPE_MISMATCH`, `RETRY_ALREADY_RECORDED`, `PREREQUISITE_NOT_VERIFIED`, `STALE_ATTEMPT_VERSION`, `INVALID_ATTEMPT_TRANSITION`, `VERIFICATION_EVIDENCE_REQUIRED`; `503 ATTEMPT_BUSY` means retry the identical request.
 
 ## 4. Exact Windows PowerShell Launch & Readiness Commands
 ```powershell
