@@ -88,6 +88,16 @@ export async function recordRunEvidence(ownerId: string, projectId: string, task
         await client.query("ROLLBACK");
         return { state: "missing" } as const;
       }
+      // A recorded attempt that is no longer running cannot publish late managed verification.
+      // FOR SHARE serializes against a concurrent attempt transition (which holds FOR UPDATE).
+      const attempt = await client.query<{ state: string }>(`
+        SELECT state FROM execution_attempts
+        WHERE user_id=$1 AND project_id=$2 AND task_id=$3 AND attempt_id=$4 FOR SHARE
+      `, scope);
+      if (attempt.rows[0] && attempt.rows[0].state !== "running" && attempt.rows[0].state !== "verified") {
+        await client.query("ROLLBACK");
+        return { state: "attempt_not_running" } as const;
+      }
       await client.query("SET LOCAL statement_timeout = '1500ms'");
       const currentRevision = await readFullProjectRevision(ownerId, projectId, client);
       if (!currentRevision) {

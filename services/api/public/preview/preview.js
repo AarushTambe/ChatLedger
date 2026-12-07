@@ -1795,11 +1795,25 @@ function renderGroupedLinks(container, items, isOutgoing) {
         }
         evSec.append(ul);
       }
+      const attempts = cached.context?.recentAttempts ?? [];
       const note = document.createElement("p");
       note.className = "meta-muted";
       note.style.marginTop = "8px";
-      note.textContent = "Structured execution attempts & test-case suites await approved Migration 013 (showing real persisted task_run_evidence receipts).";
+      note.textContent = attempts.length
+        ? `Execution attempts (Framer-reported)${cached.context?.omissions?.attemptsTruncated ? " · older omitted" : ""}:`
+        : "No execution attempts recorded for this task.";
       evSec.append(note);
+      if (attempts.length) {
+        const ul = document.createElement("ul");
+        ul.className = "insp-list";
+        for (const a of attempts) {
+          const li = document.createElement("li");
+          li.className = "insp-card mono";
+          li.textContent = `#${a.attemptNumber} ${a.role} · ${a.state}${a.reasonCode ? ` (${a.reasonCode})` : ""} · ${a.attemptId.slice(0, 8)}`;
+          ul.append(li);
+        }
+        evSec.append(ul);
+      }
     }
     host.append(evSec);
   }

@@ -461,3 +461,41 @@ This removes the project MCP entry and its encrypted credential copy. Framer ass
 Verification on Windows PowerShell 5.1, Node 22.23.2, Claude Code 2.1.336 and a disposable PostgreSQL 18 cluster with migrations 001–012 completed 1/1 in `framer/tests/mcp-chatledger.cjs`. The test checked idempotent project registration, stdio discovery, exact fixture project and task, dependencies, decisions and evidence, missing/invalid credentials, cross-project denial, relink denial, the response byte limit, service unavailability, and rollback. The database snapshot and API method log confirmed no mutations during reads. The real Claude Code client returned the unique marker from the actual MCP tool in a loopback synthetic model round trip. The existing Framer MCP discovery also passed. The disposable server was stopped. Owner live enrollment, real FreeLLMAPI provider usage and provider cost remain unverified.
 
 Framer verification also passed all five stages. Its snapshot, handoff, graph and fixture suite recorded 67 passed and four skipped. Independent source review found no remaining blocker in the scoped registration or normal bearer flow.
+
+## 17. ADR-011 Execution Lineage — Migration 013 (2026-12-07)
+
+- **Status**: Implemented & Locally tested on branch `adr-011-execution-lineage` (base `antigravity-dev` at `a12a1f3`). Not applied to the owner DB. Framer has not adopted it.
+- **Changed**:
+  - `services/api/migrations/013_execution_lineage.sql`
+  - `services/api/src/execution-attempts.ts`, `execution-attempts-format.ts`, `execution-attempts-router.ts`
+  - `server.ts` (route mount and `features.executionAttempts`)
+  - `task-run-evidence.ts` and `task-run-evidence-router.ts` (`ATTEMPT_NOT_RUNNING` fence)
+  - `task-context.ts` (`recentAttempts`)
+  - `schema-readiness.ts` (013 tables, keys, foreign keys, checks, defaults)
+  - `public/graph.js` and `public/preview/preview.js` (read-only attempt list)
+  - `tests/test-execution-attempts.ts` (new), `tests/test-migrations-010-012.ts` (populated 009 -> 013 upgrade, no backfill), `tests/verify-disposable.cjs` (`--execution-attempts-only` and the full suite)
+  - Docs: `docs/openapi.v1.json`, `docs/FRAMER_INTEGRATION_CONTRACT.md`, `docs/DECISIONS.md` (ADR-011 amendment)
+- **Verification (final tree)**:
+  - `npm run typecheck`: exit 0.
+  - `node tests/verify-disposable.cjs`: exit 0 on disposable PostgreSQL 18 with migrations 001–013. 15 TAP suites: 31 passed, 0 failed, 0 skipped. The legacy non-TAP suites also passed.
+  - The optional `FRAMER_TEST_REPO_ROOT`, managed-pilot and Playwright blocks were not configured and did not run.
+  - `test-execution-attempts.ts` covers:
+    - scope and 404s, including an unobserved repository
+    - concurrent identical admission
+    - conflicting replays
+    - the full transition matrix and late-verify fence
+    - old-receipt replay after later transitions
+    - retry numbering, a concurrent retry race, and repository/workflow-task mismatch
+    - prerequisites
+    - pagination
+    - task-context slice
+    - unchanged task status/version and unchanged `full-v2` / `review-context:v2`
+    - audit-failure rollback
+    - task and user deletion cascades
+    - two-session fence races in both orders (cancel-first gives `409 ATTEMPT_NOT_RUNNING` with no evidence; publish-first lets the waiting verify succeed), each released only after the request is observed waiting in `pg_stat_activity`
+  - A mutation check (fence disabled) makes the suite fail.
+- **Release manifest**: the §15 pinned hashes are stale for `server.ts`, `schema-readiness.ts`, `graph.js`, `openapi.v1.json`, `DECISIONS.md` and `verify-disposable.cjs`. Regenerate the manifest at merge time.
+- **Sequencing (blocker for merge)**: `npm run db:migrate` applies every file in `services/api/migrations/`. Merge this branch only after the owner's 010–012 cutover is complete, then run a separate owner-approved 013 cutover.
+- **Next**:
+  - Codex adopts the routes in Framer: admit an attempt at run start, publish managed evidence, then transition.
+  - Separate 014 approval for test-run/result and artifact-reference tables, once Framer defines the payload.

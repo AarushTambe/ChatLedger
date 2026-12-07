@@ -13,6 +13,7 @@ const requiredMigrations = [
   "010_review_context_freshness",
   "011_conversation_intelligence",
   "012_decision_lifecycle",
+  "013_execution_lineage",
 ] as const;
 
 type FailureCode = "MIGRATIONS_MISSING" | "SCHEMA_MISMATCH" | "OWNER_MISSING" | "UNAVAILABLE";
@@ -73,6 +74,22 @@ const columns = {
   decision_nodes: {
     decision_id: "uuid", node_id: "uuid", project_id: "uuid", user_id: "uuid", created_at: "timestamptz",
   },
+  execution_attempts: {
+    user_id: "uuid", project_id: "uuid", task_id: "uuid", attempt_id: "uuid", repository_id: "uuid",
+    admission_key: "text", workflow_id: "uuid", workflow_task_id: "uuid", retry_of_attempt_id: "uuid",
+    chain_root_attempt_id: "uuid", attempt_number: "int4", role: "text", source_revision: "text",
+    profile_sha256: "text", protected_inputs_sha256: "text", approval_sha256: "text", state: "text",
+    version: "int4", reason_code: "text", evidence_sha256: "text", created_at: "timestamptz", updated_at: "timestamptz",
+  },
+  execution_attempt_transitions: {
+    user_id: "uuid", project_id: "uuid", task_id: "uuid", attempt_id: "uuid", transition_key: "text",
+    from_state: "text", to_state: "text", version: "int4", reason_code: "text", evidence_sha256: "text",
+    created_at: "timestamptz",
+  },
+  execution_attempt_dependencies: {
+    user_id: "uuid", project_id: "uuid", task_id: "uuid", attempt_id: "uuid",
+    depends_on_task_id: "uuid", depends_on_attempt_id: "uuid", created_at: "timestamptz",
+  },
 };
 
 const requiredColumns = JSON.stringify(Object.entries(columns).flatMap(([relation, fields]) =>
@@ -86,6 +103,12 @@ const requiredKeys = JSON.stringify([
   { relation: "task_run_evidence", names: ["user_id", "project_id", "task_id", "run_id"] },
   { relation: "decisions", names: ["id", "project_id", "user_id"] },
   { relation: "decision_nodes", names: ["decision_id", "node_id"] },
+  { relation: "execution_attempts", names: ["user_id", "project_id", "task_id", "attempt_id"] },
+  { relation: "execution_attempts", names: ["user_id", "project_id", "admission_key"] },
+  { relation: "execution_attempts", names: ["user_id", "project_id", "task_id", "retry_of_attempt_id"] },
+  { relation: "execution_attempt_transitions", names: ["user_id", "project_id", "transition_key"] },
+  { relation: "execution_attempt_transitions", names: ["user_id", "project_id", "task_id", "attempt_id", "version"] },
+  { relation: "execution_attempt_dependencies", names: ["user_id", "project_id", "task_id", "attempt_id", "depends_on_task_id", "depends_on_attempt_id"] },
 ]);
 
 const requiredDefaults = JSON.stringify([
@@ -100,6 +123,8 @@ const requiredDefaults = JSON.stringify([
   { relation: "conversations", column: "provenance", expression: "'unknown'::text" },
   { relation: "decisions", column: "status", expression: "'unknown'::text" },
   { relation: "decision_nodes", column: "created_at", expression: "now()" },
+  { relation: "execution_attempts", column: "state", expression: "'running'::text" },
+  { relation: "execution_attempts", column: "version", expression: "1" },
 ]);
 
 const requiredChecks = JSON.stringify([
@@ -143,6 +168,16 @@ const requiredChecks = JSON.stringify([
     name: "decisions_status_check",
     predicate: "(status = ANY (ARRAY['unknown'::text, 'proposed'::text, 'accepted'::text, 'superseded'::text]))",
   },
+  {
+    relation: "execution_attempts",
+    name: "execution_attempts_state_check",
+    predicate: "(state = ANY (ARRAY['running'::text, 'cleanup-required'::text, 'verified'::text, 'failed'::text, 'cancelled'::text]))",
+  },
+  {
+    relation: "execution_attempts",
+    name: "execution_attempts_role_check",
+    predicate: "(role = ANY (ARRAY['project-worker'::text, 'checkpoint-handoff'::text]))",
+  },
 ]);
 
 const requiredForeignKeys = JSON.stringify([
@@ -175,6 +210,30 @@ const requiredForeignKeys = JSON.stringify([
     target: "project_nodes",
     localColumns: ["node_id", "project_id", "user_id"],
     targetColumns: ["id", "project_id", "user_id"],
+  },
+  {
+    relation: "execution_attempts",
+    target: "tasks",
+    localColumns: ["task_id", "project_id", "user_id"],
+    targetColumns: ["id", "project_id", "user_id"],
+  },
+  {
+    relation: "execution_attempts",
+    target: "execution_attempts",
+    localColumns: ["user_id", "project_id", "task_id", "retry_of_attempt_id"],
+    targetColumns: ["user_id", "project_id", "task_id", "attempt_id"],
+  },
+  {
+    relation: "execution_attempt_transitions",
+    target: "execution_attempts",
+    localColumns: ["user_id", "project_id", "task_id", "attempt_id"],
+    targetColumns: ["user_id", "project_id", "task_id", "attempt_id"],
+  },
+  {
+    relation: "execution_attempt_dependencies",
+    target: "execution_attempts",
+    localColumns: ["user_id", "project_id", "depends_on_task_id", "depends_on_attempt_id"],
+    targetColumns: ["user_id", "project_id", "task_id", "attempt_id"],
   },
 ]);
 

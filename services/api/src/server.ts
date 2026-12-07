@@ -12,6 +12,7 @@ import { parseProjectSearchQuery, searchProjectKnowledge } from "./project-searc
 import { observationRouter } from "./repository-observations-router";
 import { taskRepositoryLinksRouter } from "./task-repository-links-router";
 import { taskRunEvidenceRouter } from "./task-run-evidence-router";
+import { executionAttemptsRouter } from "./execution-attempts-router";
 import { projectsRouter } from "./projects-router";
 import { nodesRouter } from "./nodes-router";
 import { tasksRouter } from "./tasks-router";
@@ -70,6 +71,7 @@ app.get("/framer/v1/capabilities", (req, res) => {
       boundedContext: true,
       graphCheckpoints: true,
       runEvidence: true,
+      executionAttempts: true,
       reviewContextFreshness: true,
       search: true,
       activity: true,
@@ -104,6 +106,7 @@ app.use("/framer/v1/projects/:id", activityRouter);
 app.use("/framer/v1/projects/:id/repositories/:repositoryId/observations", observationRouter);
 app.use("/framer/v1/projects/:id/repositories/:repositoryId/task-links", taskRepositoryLinksRouter);
 app.use("/framer/v1/projects/:id/tasks/:taskId/run-evidence", taskRunEvidenceRouter);
+app.use("/framer/v1/projects/:id/tasks/:taskId/execution-attempts", executionAttemptsRouter);
 // Secure mode covers the legacy routes too, with strict loopback host binding.
 app.use("/api", requireDirectLoopback, (req, res, next) => {
   if (process.env.CHATLEDGER_LOCAL_TOKEN !== undefined) requireLocalToken(req, res, next);

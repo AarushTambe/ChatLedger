@@ -37,7 +37,7 @@ test("Migrations 010-012 incremental 001-009 upgrade, conversation intelligence,
     await admin.query(`CREATE DATABASE "${upgDb}"`);
     await admin.query(`CREATE DATABASE "${dupDb}"`);
     cpSync(baseMigDir, tempMigDir, { recursive: true });
-    for (const f of ["010_review_context_freshness.sql", "011_conversation_intelligence.sql", "012_decision_lifecycle.sql"]) {
+    for (const f of ["010_review_context_freshness.sql", "011_conversation_intelligence.sql", "012_decision_lifecycle.sql", "013_execution_lineage.sql"]) {
       rmSync(path.join(tempMigDir, f), { force: true });
     }
 
@@ -85,7 +85,10 @@ test("Migrations 010-012 incremental 001-009 upgrade, conversation intelligence,
         "010_review_context_freshness",
         "011_conversation_intelligence",
         "012_decision_lifecycle",
+        "013_execution_lineage",
       ]);
+      // ADR-011: no synthetic attempts are backfilled from legacy evidence.
+      assert.equal((await upgPool.query("SELECT 1 FROM execution_attempts")).rowCount, 0);
 
       // Legacy rows preserve unknown provenance/status and NULL review revision (no fabricated proofs or blanket 'accepted').
       const { rows: [upgEv] } = await upgPool.query<{ review_context_revision: string | null; review_context_algorithm: string | null }>(

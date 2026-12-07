@@ -493,9 +493,16 @@ function showTaskContext(ctx) {
       links: ctx.logicalNodes.map((n) => ({ label: `${n.nodeType}: ${n.name}`, targetId: `node:${n.id}` })),
     });
   }
+  if (Array.isArray(ctx.recentAttempts) && ctx.recentAttempts.length) {
+    rows.push({
+      text: `Execution attempts (Framer-reported): ${ctx.recentAttempts.map((a) =>
+        `#${a.attemptNumber} ${a.role} ${a.state}${a.reasonCode ? ` (${a.reasonCode})` : ""} · ${a.attemptId.slice(0, 8)}`).join(", ")}`
+        + (ctx.omissions?.attemptsTruncated ? " · older attempts omitted" : ""),
+    });
+  }
   if (Array.isArray(ctx.repositoryLinks) && ctx.repositoryLinks.length) {
     rows.push({
-      text: `Repository links (observed): ${ctx.repositoryLinks.map((l) => `${l.nodeId} @ ${l.sourceRevision.slice(0, 12)}`).join(", ")}`,
+      text: `Repository links (observed):${ctx.repositoryLinks.map((l) => `${l.nodeId} @ ${l.sourceRevision.slice(0, 12)}`).join(", ")}`,
     });
   }
   const omittedSections = Object.entries(ctx.omissions ?? {})
