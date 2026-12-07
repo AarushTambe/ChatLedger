@@ -37,7 +37,7 @@ test("Migrations 010-012 incremental 001-009 upgrade, conversation intelligence,
     await admin.query(`CREATE DATABASE "${upgDb}"`);
     await admin.query(`CREATE DATABASE "${dupDb}"`);
     cpSync(baseMigDir, tempMigDir, { recursive: true });
-    for (const f of ["010_review_context_freshness.sql", "011_conversation_intelligence.sql", "012_decision_lifecycle.sql", "013_execution_lineage.sql"]) {
+    for (const f of ["010_review_context_freshness.sql", "011_conversation_intelligence.sql", "012_decision_lifecycle.sql", "013_execution_lineage.sql", "014_folders_and_chat_notes.sql"]) {
       rmSync(path.join(tempMigDir, f), { force: true });
     }
 
@@ -86,6 +86,7 @@ test("Migrations 010-012 incremental 001-009 upgrade, conversation intelligence,
         "011_conversation_intelligence",
         "012_decision_lifecycle",
         "013_execution_lineage",
+        "014_folders_and_chat_notes",
       ]);
       // ADR-011: no synthetic attempts are backfilled from legacy evidence.
       assert.equal((await upgPool.query("SELECT 1 FROM execution_attempts")).rowCount, 0);

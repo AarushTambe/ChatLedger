@@ -1,4 +1,4 @@
-# ADR-020 (proposed): verification checks and artifact references (migration 014)
+# ADR-020 (proposed): verification checks and artifact references (next free migration; 014 is now folders and chat notes)
 
 Status: **Paused (2026-12-07).** The owner chose to finish ChatLedger as a standalone memory layer first (`docs/STANDALONE_DEFINITION_OF_DONE.md`). These records only matter when Framer publishes attempts; revisit then. No schema or route written.
 Closes: acceptance Gate 2 "structured test intelligence" and "artifact references"; matrix rows "Test results and verification artifacts" and "Persist actual implementation and verification outcomes".
@@ -97,4 +97,4 @@ On disposable PostgreSQL via `verify-disposable.cjs`: exact replay with checks; 
 
 1. **Owner:** accept "record what Framer produces" (phase-level checks), deferring per-case results to a later ADR. This narrows Gate 2's literal wording ("run/suite/result outcomes"), so the acceptance document should be updated to match if accepted.
 2. **Framer (Codex):** agree to send `checks` and `artifacts` on terminal transitions, including explicit `not-run` phases and, where known, `mediaType`.
-3. **Owner:** confirm migration 014 is applied only after the owner database's 010–013 cutover (Gate 6), never by a generic `db:migrate` against it before then.
+3. **Owner:** confirm this ADR's migration is applied only after the owner database's 010–014 cutover (Gate 6), never by a generic `db:migrate` against it before then.

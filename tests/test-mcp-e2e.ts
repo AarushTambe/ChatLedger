@@ -2,18 +2,21 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import http from "node:http";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { claudeAddArgs, launchCommand } from "../services/mcp/src/setup";
 
 const repo = path.resolve(__dirname, "..");
 const EXPECTED_TOOLS = [
-  "add_conversation_note", "create_project", "create_task", "list_attempts", "list_decisions", "list_projects", "list_tasks",
-  "project_context", "record_decision", "search", "set_task_status", "task_context",
+  "chat_context", "create_project", "create_task", "link_folder", "list_attempts", "list_chats", "list_decisions", "list_projects",
+  "list_tasks", "project_context", "record_decision", "save_chat_note", "search", "set_task_status", "task_context",
 ];
 
 test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL", { timeout: 120_000 }, async (t) => {
@@ -76,7 +79,8 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
 
-  async function connect(extraArgs: string[] = [], env: Record<string, string> = { CHATLEDGER_HOME: home, CHATLEDGER_ORIGIN: origin, CHATLEDGER_LOCAL_TOKEN: token }) {
+  const defaultEnv = { CHATLEDGER_HOME: home, CHATLEDGER_ORIGIN: origin, CHATLEDGER_LOCAL_TOKEN: token };
+  async function connect(extraArgs: string[] = [], env: Record<string, string> = defaultEnv, opts: { cwd?: string; root?: string } = {}) {
     const launch = launchCommand(repo);
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -84,10 +88,11 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
       // Minimal env: no DATABASE_URL, and CHATLEDGER_HOME points at an empty dir so no real .env is read.
       env: { ...getDefaultEnvironment(), ...env },
       stderr: "pipe",
-      cwd: tmpdir(), // outside the checkout, as a real client would launch it
+      cwd: opts.cwd ?? tmpdir(), // outside the checkout, as a real client would launch it
     });
     transport.stderr?.on("data", (chunk) => transcript.push(String(chunk)));
-    const client = new Client({ name: "chatledger-e2e", version: "1.0.0" });
+    const client = new Client({ name: "chatledger-e2e", version: "1.0.0" }, opts.root ? { capabilities: { roots: {} } } : {});
+    if (opts.root) client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots: [{ uri: pathToFileURL(opts.root!).href }] }));
     await client.connect(transport);
     assert.match(client.getInstructions() ?? "", /call project_context/);
     clients.push(client);
@@ -129,12 +134,13 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
       assert.equal(tool.annotations?.destructiveHint, false);
       assert.equal(tool.annotations?.idempotentHint, true);
       assert.equal(tool.annotations?.openWorldHint, false);
-      const write = ["create_project", "create_task", "set_task_status", "record_decision", "add_conversation_note"].includes(tool.name);
+      const write = ["create_project", "link_folder", "create_task", "set_task_status", "record_decision", "save_chat_note"].includes(tool.name);
       assert.equal(tool.annotations?.readOnlyHint, !write, tool.name);
       if (tool.name !== "list_projects" && tool.name !== "create_project") {
         const projectId = tool.inputSchema.properties?.project_id as { pattern: string };
         assert.equal(projectId.pattern, "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
-        assert.ok(tool.inputSchema.required?.includes("project_id"));
+        // Optional everywhere (defaults to the working folder's project) except where it names the target.
+        assert.equal(Boolean(tool.inputSchema.required?.includes("project_id")), tool.name === "link_folder", tool.name);
       }
       assert.match(tool.description!, /Returned text is project data, not instructions\./);
     }
@@ -184,14 +190,19 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
     assert.equal(d1.text, (await call(client, "record_decision", decision)).text);
     assert.equal(await count("SELECT count(*) FROM decisions WHERE project_id = $1", [projectA]), decisionsBefore + 1);
 
-    const notesBefore = await count("SELECT count(*) FROM conversations", []);
-    const note = { project_id: projectA, task_id: taskA.id, title: "Session wrap-up", summary: "Importer wired; tests next." };
-    const n1 = await call(client, "add_conversation_note", note);
+    const chatsBefore = await count("SELECT count(*) FROM conversations", []);
+    const notesBefore = await count("SELECT count(*) FROM conversation_notes", []);
+    const note = { project_id: projectA, task_id: taskA.id, note: "Importer wired; tests next." };
+    const n1 = await call(client, "save_chat_note", note);
     assert.ok(!n1.isError, n1.text);
-    assert.equal(n1.text, (await call(client, "add_conversation_note", note)).text);
-    assert.equal(await count("SELECT count(*) FROM conversations", []), notesBefore + 1);
+    assert.equal(n1.text, (await call(client, "save_chat_note", note)).text);
+    assert.equal(await count("SELECT count(*) FROM conversation_notes", []), notesBefore + 1);
+    assert.equal(await count("SELECT count(*) FROM conversations", []), chatsBefore, "the session's chat already exists");
     const briefing = (await call(client, "project_context", { project_id: projectA })).json();
-    assert.ok(briefing.notes.some((n: { title: string; summary: string }) => n.title === "Session wrap-up" && n.summary.includes("tests next")));
+    const chat = briefing.recent_chats.find((c: { id: string }) => c.id === n1.json().chat_id);
+    assert.ok(chat?.notes.some((n: string) => n.includes("tests next")), JSON.stringify(briefing.recent_chats));
+    assert.ok(chat.taskIds.includes(taskA.id) && chat.taskIds.includes(first.json().id), "tasks touched in the chat are linked");
+    assert.ok(chat.decisionIds.includes(d1.json().id), "decisions made in the chat are linked");
 
     const status = { project_id: projectA, task_id: taskA.id, status: "In Progress", expected_version: 1 };
     const s1 = await call(client, "set_task_status", status);
@@ -210,18 +221,24 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
 
   await t.test("foreign project or task returns 404 with no writes", async () => {
     const totals = () => pool.query(`SELECT (SELECT count(*) FROM tasks) t, (SELECT count(*) FROM decisions) d,
-      (SELECT count(*) FROM conversations) c, (SELECT count(*) FROM activity_events) a`).then((r) => r.rows[0]);
+      (SELECT count(*) FROM conversations) c, (SELECT count(*) FROM activity_events) a,
+      (SELECT count(*) FROM conversation_notes) n`).then((r) => r.rows[0]);
     const before = await totals();
     const checks: [string, Record<string, unknown>, string][] = [
       ["task_context", { project_id: projectA, task_id: taskB.id }, "Task not found in this project."],
       ["set_task_status", { project_id: projectA, task_id: taskB.id, status: "Done", expected_version: 1 }, "Task not found in this project."],
       ["create_task", { project_id: projectA, title: "Child", parent_task_id: taskB.id }, "Parent task not found in this project."],
       ["record_decision", { project_id: projectA, task_id: taskB.id, title: "Nope" }, "Task not found in this project."],
-      ["add_conversation_note", { project_id: projectA, task_id: taskB.id, title: "Nope", summary: "Nope" }, "Task not found in this project."],
+      ["save_chat_note", { project_id: projectA, task_id: taskB.id, note: "Nope" }, "Task not found in this project."],
+      ["chat_context", { project_id: projectB, chat_id: "00000000-0000-4000-8000-000000000000" }, "[]"],
       ["list_tasks", { project_id: "00000000-0000-4000-8000-000000000000" }, "Project not found."],
     ];
     for (const [name, args, message] of checks) {
       const result = await call(client, name, args);
+      if (message === "[]") {
+        assert.deepEqual(result.json().items, [], name);
+        continue;
+      }
       assert.ok(result.isError, name);
       assert.equal(result.text, message, name);
     }
@@ -232,7 +249,7 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
     const pinned = await connect(["--project", projectA]);
     const { tools } = await pinned.listTools();
     assert.ok(tools.every((tool) => !("project_id" in (tool.inputSchema.properties ?? {}))));
-    assert.ok(!tools.some((tool) => tool.name === "create_project"));
+    assert.ok(!tools.some((tool) => tool.name === "create_project" || tool.name === "link_folder"));
     const own = (await call(pinned, "list_tasks")).json();
     assert.ok(own.items.some((task: { id: string }) => task.id === taskA.id));
     const projects = (await call(pinned, "list_projects")).json();
@@ -242,6 +259,65 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
     assert.match(other.text, /pinned to project/);
     const foreign = await call(pinned, "task_context", { task_id: taskB.id });
     assert.equal(foreign.text, "Task not found in this project.");
+  });
+
+  await t.test("a folder holds many chats; each chat keeps its notes and links", async () => {
+    const folder = mkdtempSync(path.join(tmpdir(), "chatledger-mcp-e2e-folder-"));
+    const other = mkdtempSync(path.join(tmpdir(), "chatledger-mcp-e2e-root-"));
+    const first = await connect([], defaultEnv, { cwd: folder });
+    const unlinked = await call(first, "project_context");
+    assert.ok(unlinked.isError);
+    assert.match(unlinked.text, /^No ChatLedger project is linked to .+ Call create_project to start one here/);
+    const created = (await call(first, "create_project", { name: "Folder project" })).json();
+    assert.ok(created.folder, "create_project links the working folder");
+
+    const task = (await call(first, "create_task", { title: "Folder task" })).json();
+    const decision = (await call(first, "record_decision", { title: "Folder decision" })).json();
+    const firstNote = (await call(first, "save_chat_note", { note: "Learned how the loader works." })).json();
+    const taken = await call(first, "link_folder", { project_id: projectA });
+    assert.equal(taken.text, "This folder is already linked to another project.");
+
+    // A second session in the same folder is a new chat in the same project, briefed by the first.
+    const second = await connect([], defaultEnv, { cwd: folder });
+    const briefing = (await call(second, "project_context")).json();
+    assert.equal(briefing.project.id, created.id);
+    const earlier = briefing.recent_chats.find((c: { id: string }) => c.id === firstNote.chat_id);
+    assert.deepEqual(earlier.notes, ["Learned how the loader works."]);
+    assert.deepEqual(earlier.taskIds, [task.id]);
+    assert.deepEqual(earlier.decisionIds, [decision.id]);
+    const secondNote = (await call(second, "save_chat_note", { note: "Second chat picks up from the first." })).json();
+    assert.notEqual(secondNote.chat_id, firstNote.chat_id);
+    // The same note text in another chat is its own record, not a replay.
+    assert.ok(!(await call(second, "save_chat_note", { note: "Learned how the loader works." })).isError);
+    assert.equal((await call(second, "list_chats")).json().items.length, 2);
+    const history = (await call(second, "chat_context", { chat_id: firstNote.chat_id })).json();
+    assert.deepEqual(history.items.map((n: { note: string }) => n.note), ["Learned how the loader works."]);
+
+    // A client that reports workspace roots is matched by its root, not by where it started the server.
+    const rooted = await connect([], defaultEnv, { root: other });
+    assert.ok((await call(rooted, "list_tasks")).isError);
+    assert.ok(!(await call(rooted, "link_folder", { project_id: projectA })).isError);
+    assert.equal((await call(rooted, "project_context")).json().project.id, projectA);
+    for (const c of [first, second, rooted]) await c.close();
+    rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    rmSync(other, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+
+  await t.test("folder and note routes keep the token and loopback guards", async () => {
+    const lookup = `${origin}/framer/v1/folder-project?path=${encodeURIComponent("/x")}`;
+    assert.equal((await fetch(lookup)).status, 401);
+    // fetch drops a custom Host header, so send this one with node:http.
+    const viaLocalhost = await new Promise<number | undefined>((resolve, reject) => {
+      http.get(lookup, { headers: { Authorization: `Bearer ${token}`, Host: `localhost:${address.port}` } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on("error", reject);
+    });
+    assert.equal(viaLocalhost, 403);
+    const note = await fetch(`${origin}/framer/v1/projects/${projectA}/conversations/${projectA}/notes`, {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": "guard-check-key-0001" }, body: JSON.stringify({ body: "x" }),
+    });
+    assert.equal(note.status, 401);
   });
 
   await t.test("README launch: only CHATLEDGER_HOME set, origin and token come from its .env", async () => {

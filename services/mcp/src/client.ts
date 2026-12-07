@@ -91,7 +91,7 @@ const isReset = (error: unknown) => {
 
 export async function request(
   cfg: Config,
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "POST" | "PATCH" | "PUT",
   apiPath: string,
   options: { body?: unknown; key?: string } = {},
 ): Promise<ApiResponse> {

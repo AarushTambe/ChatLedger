@@ -14,6 +14,7 @@ const requiredMigrations = [
   "011_conversation_intelligence",
   "012_decision_lifecycle",
   "013_execution_lineage",
+  "014_folders_and_chat_notes",
 ] as const;
 
 type FailureCode = "MIGRATIONS_MISSING" | "SCHEMA_MISMATCH" | "OWNER_MISSING" | "UNAVAILABLE";
@@ -30,7 +31,11 @@ function unready(code: FailureCode, missingMigrations: string[] = []): SchemaRea
 // status mutation. Keep this contract in step with the repository queries.
 const columns = {
   users: { id: "uuid", email: "text" },
-  projects: { id: "uuid", user_id: "uuid", name: "text", updated_at: "timestamptz" },
+  projects: { id: "uuid", user_id: "uuid", name: "text", updated_at: "timestamptz", folder_path: "text" },
+  conversation_notes: {
+    id: "uuid", user_id: "uuid", project_id: "uuid", conversation_id: "uuid", body: "text",
+    idempotency_key: "text", created_at: "timestamptz",
+  },
   tasks: {
     id: "uuid", user_id: "uuid", project_id: "uuid", parent_task_id: "uuid",
     title: "text", status: "text", version: "int4", updated_at: "timestamptz",

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig, type Config } from "../services/mcp/src/client";
-import { createMcpServer, fit, idempotencyKey } from "../services/mcp/src/server";
+import { createMcpServer, fit, idempotencyKey, normalizeFolder } from "../services/mcp/src/server";
 
 const TOKEN = randomBytes(32).toString("base64url");
 const FAKE_DB_URL = "postgresql://fixture:" + randomBytes(16).toString("hex") + "@127.0.0.1:1/postgres";
@@ -15,11 +15,15 @@ test.after(() => rmSync(home, { recursive: true, force: true }));
 const cfg: Config = { origin: ORIGIN, token: TOKEN, home };
 const P = randomUUID();
 const T = randomUUID();
+const CHAT = randomUUID();
 
 type Route = (url: URL, init: RequestInit) => Response | Promise<Response>;
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 const healthy: Route = (url) => {
   if (url.pathname.endsWith("/readiness")) return json(200, { schemaVersion: 1, ready: true, missingMigrations: [] });
+  // The session's chat, its task links and notes.
+  if (url.pathname.endsWith(`/projects/${P}/conversations`)) return json(201, { conversation: { id: CHAT } });
+  if (/\/conversations\/[^/]+\/(tasks|notes)$/.test(url.pathname)) return json(201, { linked: true, note: { id: randomUUID() } });
   if (url.pathname.endsWith("/capabilities")) {
     return json(200, { features: { tasks: true, decisions: true, conversations: true, search: true, executionAttempts: true } });
   }
@@ -40,8 +44,8 @@ function mockFetch(route: Route) {
   }) as typeof fetch;
 }
 
-async function call(name: string, args: Record<string, unknown>, config = cfg, pin?: string) {
-  const { callTool } = createMcpServer(config, pin);
+async function call(name: string, args: Record<string, unknown>, config = cfg, pin?: string, server = createMcpServer(config, pin, { folder: home })) {
+  const { callTool } = server;
   const result = await callTool(name, args);
   const text = result.content[0].text;
   captured.push(text);
@@ -77,7 +81,6 @@ test("schemas reject unknown fields, bad UUIDs and oversized strings without cal
     ["set_task_status", { project_id: P, task_id: T, status: "Done", expected_version: 0 }, /^Invalid input: expected_version: must be >= 1$/],
     ["set_task_status", { project_id: P, task_id: T, status: "Done" }, /^Invalid input: expected_version: required$/],
     ["record_decision", { project_id: P, title: "t", operation_key: "short" }, /^Invalid input: operation_key: has an invalid format$/],
-    ["list_tasks", {}, /^Invalid input: project_id: required$/],
     ["create_project", { name: "n".repeat(161) }, /^Invalid input: name: must be at most 160 characters$/],
     ["record_decision", { project_id: P, title: "t", status: "superseded" }, /^Invalid input: status: must be one of proposed, accepted$/],
   ];
@@ -109,12 +112,12 @@ test("every error condition produces its one-line message", async () => {
       : u.pathname.endsWith(`/tasks/${T}`) ? json(200, { task: { id: T, version: 7 } }) : unrouted(),
       "set_task_status", { project_id: P, task_id: T, status: "Done", expected_version: 3 },
       /^Task changed \(now version 7\)\. Call task_context and retry with expected_version 7\.$/],
-    ["409 key", (_u, init) => init.method === "POST" ? json(409, { error: "Idempotency-Key conflict." }) : unrouted(),
+    ["409 key", (u, init) => init.method === "POST" && u.pathname.endsWith("/decisions") ? json(409, { error: "Idempotency-Key conflict." }) : unrouted(),
       "record_decision", { project_id: P, title: "t", operation_key: "k".repeat(20) },
       /^This operation_key was already used with different arguments\.$/],
-    ["400", (_u, init) => init.method === "POST" ? json(400, { error: "Non-empty task title (<=240 chars) is required." }) : unrouted(),
+    ["400", (u, init) => init.method === "POST" && u.pathname.endsWith(`/projects/${P}/tasks`) ? json(400, { error: "Non-empty task title (<=240 chars) is required." }) : unrouted(),
       "create_task", { project_id: P, title: "ok" }, /^Invalid input: request: Non-empty task title/],
-    ["503 busy", (_u, init) => init.method === "POST" ? json(503, { error: "Project graph is busy; retry shortly." }) : unrouted(),
+    ["503 busy", (u, init) => init.method === "POST" && u.pathname.endsWith(`/projects/${P}/tasks`) ? json(503, { error: "Project graph is busy; retry shortly." }) : unrouted(),
       "create_task", { project_id: P, title: "ok" }, /^ChatLedger is busy; retry shortly\.$/],
   ];
   for (const [label, route, name, args, expected] of cases) {
@@ -128,8 +131,8 @@ test("every error condition produces its one-line message", async () => {
 
 test("503 is retried once for reads and keyed writes, never for 4xx", async () => {
   let posts = 0;
-  mockFetch((_u, init) => {
-    if (init.method !== "POST") return unrouted();
+  mockFetch((u, init) => {
+    if (init.method !== "POST" || !u.pathname.endsWith(`/projects/${P}/tasks`)) return unrouted();
     posts++;
     return posts === 1 ? json(503, { error: "busy" }) : json(201, { task: { id: T, title: "ok", status: "Open", priority: "medium", version: 1 } });
   });
@@ -153,21 +156,26 @@ test("idempotency keys are deterministic, distinct per arguments and well-formed
   for (const key of [a, c, d]) assert.match(key, /^[A-Za-z0-9_-]{16,128}$/);
 
   const sent: string[] = [];
-  mockFetch((_u, init) => {
-    if (init.method !== "POST") return unrouted();
+  mockFetch((u, init) => {
+    if (init.method !== "POST" || !u.pathname.endsWith(`/projects/${P}/tasks`)) return unrouted();
     sent.push((init.headers as Record<string, string>)["Idempotency-Key"]);
     return json(201, { task: { id: T, title: "x", status: "Open", priority: "low", version: 1 } });
   });
+  const session = createMcpServer(cfg, undefined, { folder: home });
+  await call("create_task", { project_id: P, title: "x", priority: "low" }, cfg, undefined, session);
+  await call("create_task", { project_id: P, title: "x", priority: "low" }, cfg, undefined, session);
+  await call("create_task", { project_id: P, title: "x", priority: "low", operation_key: "my-own-key-123456" }, cfg, undefined, session);
   await call("create_task", { project_id: P, title: "x", priority: "low" });
-  await call("create_task", { project_id: P, title: "x", priority: "low" });
-  await call("create_task", { project_id: P, title: "x", priority: "low", operation_key: "my-own-key-123456" });
-  assert.deepEqual(sent, [a, a, "my-own-key-123456"]);
+  assert.equal(sent[0], sent[1], "a retry in the same chat reuses its key");
+  assert.equal(sent[2], "my-own-key-123456");
+  assert.notEqual(sent[3], sent[0], "another chat records its own write");
+  assert.match(sent[0], /^[A-Za-z0-9_-]{16,128}$/);
 });
 
 test("record_decision is stored as proposed unless the caller says accepted", async () => {
-  const bodies: { status: string }[] = [];
-  mockFetch((_u, init) => {
-    if (init.method !== "POST") return unrouted();
+  const bodies: { status: string; conversationId?: string }[] = [];
+  mockFetch((u, init) => {
+    if (init.method !== "POST" || !u.pathname.endsWith("/decisions")) return unrouted();
     const body = JSON.parse(String(init.body));
     bodies.push(body);
     return json(201, { decision: { id: T, title: body.title, status: body.status, taskId: null } });
@@ -175,6 +183,7 @@ test("record_decision is stored as proposed unless the caller says accepted", as
   await call("record_decision", { project_id: P, title: "a" });
   await call("record_decision", { project_id: P, title: "b", status: "accepted" });
   assert.deepEqual(bodies.map((b) => b.status), ["proposed", "accepted"]);
+  assert.ok(bodies.every((b) => b.conversationId === CHAT), "decisions are linked to the session's chat");
 });
 
 test("results over 16 KiB are truncated with next_offset or next_cursor", async () => {
@@ -222,6 +231,32 @@ CHATLEDGER_LOCAL_TOKEN=${TOKEN}
   rmSync(dir, { recursive: true, force: true });
   const empty = loadConfig({ CHATLEDGER_HOME: home });
   assert.match(empty.error ?? "", /^ChatLedger token not found/);
+});
+
+test("without project_id, tools use the project linked to the working folder", async () => {
+  mockFetch((u) => u.pathname.endsWith("/folder-project") ? json(404, { error: "No project is linked to this folder." }) : unrouted());
+  const missing = await call("project_context", {});
+  assert.ok(missing.isError);
+  assert.match(missing.text, /^No ChatLedger project is linked to .+\. Call create_project to start one here, or link_folder to attach an existing project\.$/);
+
+  // An API older than migration 014 answers with Express's default 404, which is not "not linked".
+  mockFetch((u) => u.pathname.endsWith("/folder-project") ? new Response("Cannot GET", { status: 404 }) : unrouted());
+  assert.match((await call("list_tasks", {})).text, /^This ChatLedger API is older than the MCP server expects/);
+  const atHome = await call("list_tasks", {}, cfg, undefined, createMcpServer(cfg, undefined, { folder: homedir() }));
+  assert.match(atHome.text, /^The working folder is unknown/);
+
+  const seen: string[] = [];
+  mockFetch((u) => {
+    if (u.pathname.endsWith("/folder-project")) {
+      seen.push(u.searchParams.get("path")!);
+      return json(200, { project: { id: P } });
+    }
+    if (u.pathname.endsWith(`/projects/${P}/tasks`)) return json(200, { items: [], total: 0, nextOffset: null });
+    return unrouted();
+  });
+  const listed = await call("list_tasks", {});
+  assert.ok(!listed.isError, listed.text);
+  assert.deepEqual(seen, [normalizeFolder(home)]);
 });
 
 test("pinned servers refuse project_id", async () => {

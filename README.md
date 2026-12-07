@@ -57,11 +57,18 @@ ChatLedger ships an MCP server (`services/mcp/`) so Claude Code, Codex CLI, Curs
 2. **Print the setup commands**: `npm run mcp:setup`. Nothing is run, and no token is printed; the server reads `CHATLEDGER_LOCAL_TOKEN` from this checkout's `.env` when it starts.
 3. **Paste** the command for your agent: the `claude mcp add …` line for Claude Code, the JSON block for Cursor, Gemini CLI or a `.mcp.json`, or the TOML block for Codex CLI. Restart the agent and ask it to "list my ChatLedger projects".
 
-To restrict an agent to one project, append `--project <project-uuid>` to the server args; its tools then take no `project_id` and `create_project` is hidden.
+To restrict an agent to one project, append `--project <project-uuid>` to the server args; its tools then take no `project_id`, and `create_project` and `link_folder` are hidden.
 
 ### How agents keep memory between sessions
 
-ChatLedger stores only what agents (or you) record: tasks, decisions and session notes. The server tells every agent the routine: at the start, find or create the project for the current repository and read `project_context`; at the end, save what it learned with `add_conversation_note` (up to 2,000 characters) and settled choices with `record_decision`. The next session in that repository starts from that briefing instead of re-reading the code. It is a summary, not a copy of the codebase: an agent still opens files when it needs exact code.
+ChatLedger stores only what agents (or you) record. It keeps memory at two levels:
+
+- **Folder:** each project is linked to one working folder. The server finds the folder from the client's workspace root (or, failing that, the folder the client started it in), so tools need no `project_id`: they act on the folder's project. In a new folder the first call says no project is linked; the agent then runs `create_project` (which links the folder) or `link_folder` for an existing project.
+- **Chat:** every agent session is its own chat in the folder's project. Notes saved with `save_chat_note` go to that chat, and the tasks it creates or updates and the decisions it records are linked to it automatically.
+
+At the start of a session the agent reads `project_context`: the folder's tasks and decisions plus its recent chats, each with its latest notes and the tasks and decisions it touched. The next chat in the folder starts from that briefing instead of re-reading the code. It is a summary, not a copy of the codebase: an agent still opens files when it needs exact code.
+
+Folder paths are compared exactly (lower-cased on Windows). Opening the same repository from a different path, such as a second clone, counts as a different folder until you `link_folder` it. A project has one folder; linking a new one replaces the old.
 
 ### Tools
 
@@ -69,7 +76,10 @@ ChatLedger stores only what agents (or you) record: tasks, decisions and session
 |---|---|---|
 | `list_projects` | find a `project_id` | `GET /projects` |
 | `create_project` | start a project for a new repository | `POST /projects` |
-| `project_context` | start-of-session briefing: recent tasks, decisions, notes | `GET /projects/:id/context`, `/decisions`, `/conversations` |
+| `link_folder` | attach the working folder to an existing project | `PUT /projects/:id/folder` |
+| `project_context` | start-of-session briefing: tasks, decisions, recent chats and their notes | `GET /projects/:id/context`, `/decisions`, `/conversations`, `/conversations/notes` |
+| `list_chats` | list the folder's chats and what each touched | `GET /projects/:id/conversations` |
+| `chat_context` | read one chat's notes | `GET /projects/:id/conversations/notes?conversationId=` |
 | `list_tasks` | pick a task, see status and version | `GET /projects/:id/tasks` |
 | `task_context` | read one task before working on it | `GET /projects/:id/tasks/:taskId/context` |
 | `list_decisions` | check what was already decided | `GET /projects/:id/decisions` |
@@ -78,9 +88,9 @@ ChatLedger stores only what agents (or you) record: tasks, decisions and session
 | `create_task` | track new work | `POST /projects/:id/tasks` |
 | `set_task_status` | change status (the only tool that does) | `PATCH /projects/:id/tasks/:taskId/status` |
 | `record_decision` | record a decision (`proposed` unless the user confirmed it: `status: "accepted"`) | `POST /projects/:id/decisions` |
-| `add_conversation_note` | save a session summary | `POST /projects/:id/conversations` |
+| `save_chat_note` | add a note to this chat (save as you go and at the end) | `POST /projects/:id/conversations/:chatId/notes` |
 
-Every write sends an `Idempotency-Key` derived from its arguments, so retrying an identical call returns the original result instead of a duplicate. Pass `operation_key` to choose the key yourself. Lists return 20 compact items per page with `next_offset` or `next_cursor`; every result stays under 16 KiB.
+Every write sends an `Idempotency-Key` derived from its arguments and the chat, so retrying an identical call in the same chat returns the original result instead of a duplicate, while another chat doing the same thing is recorded as its own action. Pass `operation_key` to choose the key yourself. Lists return 20 compact items per page with `next_offset` or `next_cursor`; every result stays under 16 KiB.
 
 ### Troubleshooting
 
@@ -92,6 +102,7 @@ Every write sends an `Idempotency-Key` derived from its arguments, so retrying a
 | `ChatLedger API has no CHATLEDGER_LOCAL_TOKEN configured…` | Add the token to `.env` and restart `npm run dev:api`. |
 | `ChatLedger only accepts direct loopback calls…` / `CHATLEDGER_ORIGIN must be http://127.0.0.1:<port>…` | Use `http://127.0.0.1:<port>`, not `localhost`, another host, `https` or a path. |
 | `ChatLedger database is missing migrations: …` / `…schema does not match…` | `npm run db:migrate`, then retry. |
+| `No ChatLedger project is linked to <folder>…` | Call `create_project` from that folder, or `link_folder` with an existing project's id. Or pass `project_id` explicitly. |
 | `ChatLedger has no owner record yet…` | Check `CHATLEDGER_OWNER_EMAIL`/`CHATLEDGER_OWNER_NAME` in `.env`, then `npm run db:migrate`. |
 | `ChatLedger API cannot reach its database…` | Start PostgreSQL and check `DATABASE_URL` in `.env`. |
 | `<Thing> not found in this project.` / `Project not found.` | Check the ids with `list_projects` / `list_tasks`; tasks belong to exactly one project. |
