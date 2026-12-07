@@ -186,10 +186,16 @@ test("Framer consumer end-to-end contract smoke test against disposable PostgreS
     assert.equal(recRes.status, 200);
     assert.equal((await recRes.json()).summary.observedMatch, 1);
 
-    // 6. Full-v2 Checkpoint, Managed Publication, Replay, Milestone & Activity Cursor
+    // 6. Full-v2 Checkpoint, review-context:v2 Publication, Replay, Milestone & Activity Cursor
+    const preCtxRes = await req(`/projects/${project.id}/tasks/${mainTask.id}/context`);
+    assert.equal(preCtxRes.status, 200);
+    const preCtxJson = await preCtxRes.json();
+    assert.equal(preCtxJson.graph.reviewContextAlgorithm, "review-context:v2");
+
     const cpRes = await req(`/projects/${project.id}/checkpoints`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
     assert.equal(cpRes.status, 200);
     const { revision } = await cpRes.json();
+    assert.equal(preCtxJson.graph.revision, revision);
 
     const runId = randomUUID();
     const evPayload = {
@@ -201,6 +207,8 @@ test("Framer consumer end-to-end contract smoke test against disposable PostgreS
       sourceSha256: "d".repeat(64),
       candidateSha256: "e".repeat(64),
       testSha256: "f".repeat(64),
+      reviewContextRevision: preCtxJson.graph.reviewContextRevision,
+      reviewContextAlgorithm: "review-context:v2",
     };
     const evRes = await req(`/projects/${project.id}/tasks/${mainTask.id}/run-evidence`, {
       method: "POST",

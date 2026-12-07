@@ -150,6 +150,7 @@ export async function createNode(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
     await lockProjectGraph(client, input.projectId);
 
     const parentCheck = await client.query<{
@@ -167,6 +168,16 @@ export async function createNode(
 
     if (parentCheck.rows[0].lifecycle_state === "archived") {
       throw new Error("Cannot create a child under an archived node.");
+    }
+
+    if (input.sourceConversationId) {
+      const convCheck = await client.query(
+        "SELECT 1 FROM projects_conversations WHERE user_id = $1 AND project_id = $2 AND conversation_id = $3",
+        [input.userId, input.projectId, input.sourceConversationId],
+      );
+      if (convCheck.rowCount === 0) {
+        throw new Error("Source conversation not found in this project.");
+      }
     }
 
     const result = await client.query<ProjectNode>(
@@ -257,6 +268,7 @@ export async function updateNode(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
 
     const scopeResult = await client.query<{ project_id: string }>(
       `SELECT project_id
@@ -323,6 +335,16 @@ export async function updateNode(
       input.sourceConversationId !== undefined
         ? input.sourceConversationId
         : current.source_conversation_id;
+
+    if (nextSourceConversationId) {
+      const convCheck = await client.query(
+        "SELECT 1 FROM projects_conversations WHERE user_id = $1 AND project_id = $2 AND conversation_id = $3",
+        [input.userId, current.project_id, nextSourceConversationId],
+      );
+      if (convCheck.rowCount === 0) {
+        throw new Error("Source conversation not found in this project.");
+      }
+    }
 
     const updatedResult = await client.query<ProjectNode>(
       `UPDATE project_nodes
@@ -402,6 +424,7 @@ export async function moveNode(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
 
     const scopeResult = await client.query<{ project_id: string }>(
       `SELECT project_id
@@ -534,6 +557,7 @@ export async function archiveNode(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
 
     const scopeResult = await client.query<{ project_id: string }>(
       `SELECT project_id

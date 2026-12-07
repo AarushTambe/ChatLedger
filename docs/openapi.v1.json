@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "http://127.0.0.1:4000",
+      "url": "http://127.0.0.1:3003",
       "description": "Direct IPv4 loopback local service (Host must match 127.0.0.1:<port>)"
     }
   ],
@@ -49,9 +49,12 @@
           "artifactSha256": { "$ref": "#/components/schemas/Sha256Hex" },
           "sourceSha256": { "$ref": "#/components/schemas/Sha256Hex" },
           "candidateSha256": { "$ref": "#/components/schemas/Sha256Hex" },
-          "testSha256": { "$ref": "#/components/schemas/Sha256Hex" }
+          "testSha256": { "$ref": "#/components/schemas/Sha256Hex" },
+          "reviewContextRevision": { "$ref": "#/components/schemas/Sha256Hex" },
+          "reviewContextAlgorithm": { "type": "string", "enum": ["review-context:v2", "review-context:v1"] }
         }
-      }
+      },
+      "DecisionStatus": { "type": "string", "enum": ["unknown", "proposed", "accepted", "superseded"] }
     }
   },
   "paths": {
@@ -104,11 +107,11 @@
       }
     },
     "/framer/v1/projects/{id}/nodes": {
-      "post": { "summary": "Create child node under active parent (defaults to root node)", "responses": { "201": { "description": "Node created" }, "409": { "description": "Duplicate sibling or archived parent" } } }
+      "post": { "summary": "Create child node under active parent (defaults to root node; optional sourceConversationId)", "responses": { "201": { "description": "Node created" }, "404": { "description": "Parent or sourceConversationId not found" }, "409": { "description": "Duplicate sibling or archived parent" } } }
     },
     "/framer/v1/projects/{id}/nodes/{nodeId}": {
-      "get": { "summary": "Get node", "responses": { "200": { "description": "Node" }, "404": { "description": "Not found" } } },
-      "patch": { "summary": "Version-checked node update", "responses": { "200": { "description": "Updated node" }, "409": { "description": "Version or name conflict" } } }
+      "get": { "summary": "Get node (including sourceConversationId)", "responses": { "200": { "description": "Node" }, "404": { "description": "Not found" } } },
+      "patch": { "summary": "Version-checked node update (including optional sourceConversationId)", "responses": { "200": { "description": "Updated node" }, "404": { "description": "Node or sourceConversationId not found" }, "409": { "description": "Version or name conflict" } } }
     },
     "/framer/v1/projects/{id}/nodes/{nodeId}/children": {
       "get": { "summary": "List direct children of node (max 100)", "responses": { "200": { "description": "Children" } } }
@@ -121,7 +124,13 @@
     },
     "/framer/v1/projects/{id}/tasks": {
       "get": { "summary": "List tasks in project (limit 1-50)", "responses": { "200": { "description": "Task list" } } },
-      "post": { "summary": "Create task or subtask (optional Idempotency-Key)", "responses": { "200": { "description": "Replay" }, "201": { "description": "Created" }, "409": { "description": "Scope or idempotency conflict" } } }
+      "post": {
+        "summary": "Atomic idempotent task or subtask creation across all normalized fields (optional Idempotency-Key)",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$" } }
+        ],
+        "responses": { "200": { "description": "Exact immutable creation receipt replay" }, "201": { "description": "Created" }, "409": { "description": "Payload/legacy idempotency or scope conflict" }, "503": { "description": "Lock/storage busy; safe to retry" } }
+      }
     },
     "/framer/v1/projects/{id}/tasks/{taskId}": {
       "get": { "summary": "Get task, subtasks, dependencies, and linked logical nodes", "responses": { "200": { "description": "Task details" }, "404": { "description": "Not found" } } }
@@ -138,6 +147,9 @@
     "/framer/v1/projects/{id}/tasks/{taskId}/dependencies": {
       "post": { "summary": "Add cycle-checked task prerequisite", "responses": { "201": { "description": "Dependency added" }, "409": { "description": "Cycle or self-dependency" } } }
     },
+    "/framer/v1/projects/{id}/tasks/{taskId}/dependencies/{dependsOnTaskId}": {
+      "delete": { "summary": "Remove task prerequisite with lockProjectGraph and audit event", "responses": { "200": { "description": "Dependency removed" }, "404": { "description": "Not found" } } }
+    },
     "/framer/v1/projects/{id}/tasks/{taskId}/nodes": {
       "post": { "summary": "Link task to project node", "responses": { "200": { "description": "Link saved" } } }
     },
@@ -150,12 +162,13 @@
     "/framer/v1/projects/{id}/tasks/{taskId}/run-evidence": {
       "get": { "summary": "List up to 20 recent run-evidence receipts", "responses": { "200": { "description": "Evidence list" } } },
       "post": {
-        "summary": "Atomically record run evidence against current full-v2 graph (for managed-local-verified) or replay exact runId",
+        "summary": "Atomically validate full-v2 checkpointRevision + review-context:v2 reviewContextRevision (for new managed-local-verified) or replay historical receipt",
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RunEvidenceInput" } } } },
         "responses": {
-          "200": { "description": "Committed receipt or exact replay" },
+          "200": { "description": "Committed receipt or exact historical replay" },
+          "400": { "description": "Invalid payload or REVIEW_CONTEXT_REQUIRED on new managed publication" },
           "404": { "description": "Task or checkpoint not found" },
-          "409": { "description": "STALE_GRAPH_CHECKPOINT or runId payload/mode conflict" },
+          "409": { "description": "STALE_GRAPH_CHECKPOINT | STALE_REVIEW_CONTEXT | UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM | runId conflict" },
           "503": { "description": "Transient lock/statement timeout; retry with identical runId and payload" }
         }
       }
@@ -170,14 +183,43 @@
       }
     },
     "/framer/v1/projects/{id}/decisions": {
-      "get": { "summary": "List persisted decisions for project (optional taskId filter)", "responses": { "200": { "description": "Decision list" } } },
-      "post": { "summary": "Record architectural/product decision (optional Idempotency-Key)", "responses": { "200": { "description": "Replay" }, "201": { "description": "Created" } } }
+      "get": { "summary": "List persisted decisions (optional taskId, nodeId, status filters)", "responses": { "200": { "description": "Decision list" } } },
+      "post": { "summary": "Record architectural decision (proposed|accepted) with optional subsystem nodeIds, conversationId & Idempotency-Key", "responses": { "200": { "description": "Replay" }, "201": { "description": "Created" } } }
+    },
+    "/framer/v1/projects/{id}/decisions/{decisionId}/accept": {
+      "post": { "summary": "Transition unknown or proposed decision to accepted under project_graph lock", "responses": { "200": { "description": "Accepted" }, "409": { "description": "Already superseded" } } }
+    },
+    "/framer/v1/projects/{id}/decisions/{decisionId}/supersede": {
+      "post": { "summary": "Atomically supersede decision with cycle prevention and preserved history", "responses": { "200": { "description": "Superseded" }, "409": { "description": "Cycle, self-link, or status conflict" } } }
+    },
+    "/framer/v1/projects/{id}/decisions/{decisionId}/nodes": {
+      "post": { "summary": "Link active decision to subsystem node", "responses": { "200": { "description": "Linked" }, "409": { "description": "Superseded conflict" } } }
+    },
+    "/framer/v1/projects/{id}/decisions/{decisionId}/nodes/{nodeId}": {
+      "delete": { "summary": "Unlink decision and subsystem node", "responses": { "200": { "description": "Unlinked" }, "404": { "description": "Not found" } } }
+    },
+    "/framer/v1/projects/{id}/conversations": {
+      "get": { "summary": "List project conversations with untrusted provenance metadata and linkedTaskIds/linkedDecisionIds/linkedNodeIds (optional taskId filter)", "responses": { "200": { "description": "Conversation list" } } },
+      "post": { "summary": "Record bounded conversation summary/excerpt with SHA-256 verification and externalRef deduplication", "responses": { "200": { "description": "Deduplicated replay" }, "201": { "description": "Created" }, "409": { "description": "externalRef content or scope conflict" } } }
+    },
+    "/framer/v1/projects/{id}/conversations/{conversationId}/tasks": {
+      "post": { "summary": "Link project conversation to task in same project scope", "responses": { "200": { "description": "Linked" }, "404": { "description": "Not found" } } }
     },
     "/framer/v1/projects/{id}/activity": {
       "get": { "summary": "Keyset-paginated durable activity events (optional taskId, limit 1-50, cursor)", "responses": { "200": { "description": "Activity page" } } }
     },
     "/framer/v1/projects/{id}/context": {
       "get": { "summary": "Bounded (<=16 KiB) project context snapshot", "responses": { "200": { "description": "Project context" } } }
+    },
+    "/framer/v1/projects/{id}/search": {
+      "get": {
+        "summary": "Bounded (<=16 KiB) project-wide PostgreSQL full-text & identifier search across decisions, tasks, nodes, untrusted conversations, and evidence",
+        "responses": {
+          "200": { "description": "Paginated search results with explicit omission counts & trustLevel labeling" },
+          "400": { "description": "Invalid query/filter parameters" },
+          "404": { "description": "Project not found" }
+        }
+      }
     },
     "/framer/v1/projects/{id}/graph": {
       "get": { "summary": "Bounded visualization graph (80/40/160) with authoritative full-v2 revision", "responses": { "200": { "description": "Project graph" } } }

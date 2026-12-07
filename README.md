@@ -14,19 +14,35 @@ It connects conversations, projects, decisions, and tasks through persistent rec
 - AI-generated summaries never override authoritative task records.
 - Every important state transition is verifiable and auditable.
 
-## Planned architecture
+## Layout
 
-- `apps/` — web interfaces
-- `services/` — API, persistence, and integration services
-- `data-model/` — domain model and schema documentation
-- `docs/` — architecture, requirements, and decisions
-- `tests/` — automated verification
+- `services/api/` — Express 5 API over PostgreSQL (`src/`), SQL migrations (`migrations/`), static graph/control pages (`public/`)
+- `apps/web/` — small Next.js dashboard using the legacy `/api` routes
+- `data-model/`, `docs/` — domain model, architecture, ADRs, Framer contract, `openapi.v1.json`
+- `tests/` — test suites, run against a throwaway PostgreSQL cluster by `verify-disposable.cjs`
 
-## Development status
+## Setup
 
-Phase 0: Repository and development environment.
+Requires Node 22–24 and PostgreSQL (its `bin` directory on `PATH` for tests).
 
-The application is not yet implemented. Architecture and implementation details will be added as they are verified.
+`.env` in the repo root:
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | PostgreSQL connection string (required) |
+| `CHATLEDGER_OWNER_EMAIL`, `CHATLEDGER_OWNER_NAME` | The single local owner (required) |
+| `CHATLEDGER_LOCAL_TOKEN` | Bearer token, 43–128 chars of `[A-Za-z0-9_-]`; required for `/framer/v1`, optional for `/api` |
+| `PORT` | API port, default `3002` |
+
+```sh
+npm install
+npm run db:migrate   # apply services/api/migrations
+npm run dev:api      # http://127.0.0.1:3002 (loopback only)
+npm run typecheck
+npm run test:all     # full suite on a disposable PostgreSQL cluster
+```
+
+The API only answers direct IPv4 loopback requests. See `docs/FRAMER_INTEGRATION_CONTRACT.md` and `docs/openapi.v1.json` for the `/framer/v1` API.
 
 ## Design constraint
 

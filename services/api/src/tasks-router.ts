@@ -1,18 +1,18 @@
 import express, { type ErrorRequestHandler } from "express";
-import { pool } from "./db";
 import { findLocalOwnerId } from "./local-owner";
 import { getNode } from "./nodes-repository";
 import { getProject } from "./projects-repository";
 import { evidenceUuid } from "./task-run-evidence-format";
 import {
   addTaskDependency,
-  createTask,
+  createTaskIdempotent,
   getTask,
   getTaskNodes,
   linkTaskToNode,
   listSubtasks,
   listTaskDependencies,
   listTasks,
+  removeTaskDependency,
   unlinkTaskFromNode,
   type Task,
   type TaskNodeRelationship,
@@ -22,6 +22,7 @@ import {
 const validPriorities: TaskPriority[] = ["low", "medium", "high", "urgent"];
 const validRelationships: TaskNodeRelationship[] = ["target", "context", "verification", "output"];
 const idempotencyPattern = /^[A-Za-z0-9_-]{16,128}$/;
+const allowedCreateTaskFields = new Set(["title", "description", "acceptanceCriteria", "priority", "parentTaskId"]);
 
 function formatTask(t: Task) {
   return {
@@ -84,7 +85,16 @@ tasksRouter.get("/", async (req, res) => {
 });
 
 tasksRouter.post("/", express.json({ limit: "16kb", inflate: false }), async (req, res) => {
-  const { title, description, acceptanceCriteria, priority, parentTaskId } = req.body ?? {};
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    res.status(400).json({ error: "Task request body must be a JSON object." });
+    return;
+  }
+  const unknownFields = Object.keys(req.body).filter((k) => !allowedCreateTaskFields.has(k));
+  if (unknownFields.length > 0) {
+    res.status(400).json({ error: `Unsupported task field(s): ${unknownFields.join(", ")}.` });
+    return;
+  }
+  const { title, description, acceptanceCriteria, priority, parentTaskId } = req.body as Record<string, unknown>;
   const keyHeaders = req.headersDistinct["idempotency-key"];
   const key = keyHeaders?.length === 1 ? keyHeaders[0] : undefined;
   if (keyHeaders && (!key || !idempotencyPattern.test(key))) {
@@ -103,8 +113,8 @@ tasksRouter.post("/", express.json({ limit: "16kb", inflate: false }), async (re
     res.status(400).json({ error: "acceptanceCriteria must be null or string <= 4000 chars." });
     return;
   }
-  const selectedPriority = priority ?? "medium";
-  if (!validPriorities.includes(selectedPriority)) {
+  const selectedPriority = priority === undefined || priority === null ? "medium" : priority;
+  if (typeof selectedPriority !== "string" || !validPriorities.includes(selectedPriority as TaskPriority)) {
     res.status(400).json({ error: "Invalid task priority." });
     return;
   }
@@ -118,63 +128,38 @@ tasksRouter.post("/", express.json({ limit: "16kb", inflate: false }), async (re
     const scope = await resolveTaskScope(req, res);
     if (!scope) return;
     const { ownerId, projectId } = scope;
-    if (resolvedParentId) {
-      const parent = await getTask(ownerId, resolvedParentId);
-      if (!parent || parent.project_id !== projectId) {
-        res.status(404).json({ error: "Parent task not found in this project." });
-        return;
-      }
+    const outcome = await createTaskIdempotent(
+      ownerId,
+      projectId,
+      {
+        title,
+        description: description ?? null,
+        acceptanceCriteria: acceptanceCriteria ?? null,
+        priority: selectedPriority as TaskPriority,
+        parentTaskId: resolvedParentId,
+      },
+      key,
+    );
+    if (outcome.state === "busy") {
+      res.status(503).json({ error: "Project graph is busy; retry shortly." });
+      return;
     }
-    if (key) {
-      const client = await pool.connect();
-      try {
-        await client.query("BEGIN");
-        await client.query("SET LOCAL lock_timeout = '1500ms'");
-        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-          `task-create:${ownerId}:${projectId}:${key}`,
-        ]);
-        const prior = await client.query<{ entity_id: string; payload: { title?: string; parent_task_id?: string | null } }>(
-          `SELECT entity_id, payload FROM activity_events
-           WHERE user_id = $1 AND project_id = $2 AND event_type = 'task.created'
-             AND payload ->> 'idempotency_key' = $3 LIMIT 1`,
-          [ownerId, projectId, key],
-        );
-        if (prior.rows[0]) {
-          const prev = prior.rows[0];
-          if (prev.payload.title !== title.trim() || (prev.payload.parent_task_id ?? null) !== resolvedParentId) {
-            await client.query("ROLLBACK");
-            res.status(409).json({ error: "Idempotency-Key conflict." });
-            return;
-          }
-          const existing = await getTask(ownerId, prev.entity_id);
-          await client.query("COMMIT");
-          if (existing) {
-            res.status(200).json({ schemaVersion: 1, task: formatTask(existing) });
-            return;
-          }
-        }
-        await client.query("COMMIT");
-      } catch (err) {
-        await client.query("ROLLBACK").catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
+    if (outcome.state === "project_not_found") {
+      res.status(404).json({ error: "Project not found." });
+      return;
     }
-
-    const task = await createTask(ownerId, title, projectId, description ?? null, selectedPriority, {
-      parentTaskId: resolvedParentId,
-      acceptanceCriteria: acceptanceCriteria ?? null,
+    if (outcome.state === "parent_not_found") {
+      res.status(404).json({ error: "Parent task not found in this project." });
+      return;
+    }
+    if (outcome.state === "conflict") {
+      res.status(409).json({ error: outcome.error });
+      return;
+    }
+    res.status(outcome.state === "replayed" ? 200 : 201).json({
+      schemaVersion: 1,
+      task: formatTask(outcome.task),
     });
-    if (key) {
-      await pool.query(
-        `UPDATE activity_events
-         SET payload = payload || jsonb_build_object('idempotency_key', $1::text)
-         WHERE user_id = $2 AND project_id = $3 AND task_id = $4 AND event_type = 'task.created'`,
-        [key, ownerId, projectId, task.id],
-      );
-    }
-    res.status(201).json({ schemaVersion: 1, task: formatTask(task) });
   } catch (error) {
     const msg = error instanceof Error ? error.message : "";
     if (msg.includes("Parent task") || msg.includes("project scope")) res.status(409).json({ error: msg });
@@ -248,6 +233,27 @@ tasksRouter.post("/:taskId/dependencies", express.json({ limit: "2kb", inflate: 
     const msg = error instanceof Error ? error.message : "";
     if (msg.includes("Circular") || msg.includes("itself")) res.status(409).json({ error: msg });
     else res.status(503).json({ error: "Unable to add task dependency." });
+  }
+});
+
+tasksRouter.delete("/:taskId/dependencies/:dependsOnTaskId", async (req, res) => {
+  const taskId = evidenceUuid(req.params.taskId);
+  const dependsOnTaskId = evidenceUuid(req.params.dependsOnTaskId);
+  if (!taskId || !dependsOnTaskId) {
+    res.status(400).json({ error: "Valid taskId and dependsOnTaskId UUIDs are required." });
+    return;
+  }
+  try {
+    const scope = await resolveTaskScope(req, res);
+    if (!scope) return;
+    const removed = await removeTaskDependency(scope.ownerId, scope.projectId, taskId, dependsOnTaskId);
+    if (!removed) {
+      res.status(404).json({ error: "Task dependency not found." });
+      return;
+    }
+    res.json({ schemaVersion: 1, removed: true, taskId, dependsOnTaskId });
+  } catch {
+    res.status(503).json({ error: "Unable to remove task dependency." });
   }
 });
 

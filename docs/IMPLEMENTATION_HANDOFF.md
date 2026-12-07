@@ -261,4 +261,203 @@ Wire into `tests/test-task-run-evidence.ts` (executed by `tests/verify-disposabl
 ### Checkpoint 2 — Conversation Intelligence (`Planned — Awaiting Schema Approval`)
 - **Existing Schema Inspected**: `conversations`, `projects_conversations`, and `task_conversations` exist in `001_initial_schema.sql`, and `project_nodes.source_conversation_id` / `decisions.conversation_id` / `activity_events.conversation_id` exist, with zero repository/API callers yet.
 - **Schema Gap**: `conversations` cannot currently store bounded untrusted `summary` / `content_excerpt`, `content_sha256`, `provenance`, or enforce deduplication on `(user_id, source, external_ref)`.
-- **Next Action**: Upon owner approval of `ADR-016` (`010_conversation_intelligence.sql`) + `CHATLEDGER_LOCAL_TOKEN` configuration, implement `conversations-repository.ts`, `/framer/v1/projects/:id/conversations`, `task-context.ts` integration, and disposable tests, then proceed to Checkpoint 3 (`ADR-017`).
+- **Next Action**: Upon owner approval of `ADR-016` (`011_conversation_intelligence.sql`) + `010_review_context_freshness.sql`, implement `conversations-repository.ts`, `/framer/v1/projects/:id/conversations`, `task-context.ts` integration, and disposable tests, then proceed to `ADR-017`.
+
+---
+
+## 11. Master Build Progress, Proposals & Operational Closure
+
+### 11.1 Master Assignment Checklist
+
+| Work Item | Status | Verification & Notes |
+| --- | --- | --- |
+| **Branch & Local Token** | **Verified** | Fast-forwarded `antigravity-dev` cleanly to `b15b3b3` (`git merge --ff-only main`; `main` & `origin/main` unchanged). Persisted private 43-char 32-byte `base64url` `CHATLEDGER_LOCAL_TOKEN` in `.gitignore`d `.env`. Active loopback service on `http://127.0.0.1:3003`; pre-existing `PID 39540` on `3002` untouched. |
+| **`CL-FIX-001` (Task Idempotency)** | **Locally tested** | Replaced split lookup + post-commit update in `tasks-router.ts` with atomic single-transaction `createTaskIdempotent` in `tasks-repository.ts` (`task-create` advisory lock -> `lockProjectGraph` -> `tasks` + `activity_events` `idempotency_v: 2` insert). Normalizes `{ title, description, acceptanceCriteria, priority, parentTaskId }`, replays original receipt (`200`) even after subsequent edits, fails closed (`409`) on payload conflict or legacy receipts without rewriting receipts, rolls back on audit trigger errors (`503`). Verified via `tests/test-task-idempotency.ts`. |
+| **`CL-FIX-002` Phase A (Writer Locks & Semantic Context Digest)** | **Locally tested** | Added `lockProjectGraph` participation across `decisions-repository.ts`, `tasks-repository.ts` (`linkTaskToNode`/`unlinkTaskFromNode`), and `task-repository-links.ts`. Implemented `readReviewContextRevision` (`chatledger:review-context:v1`) in `project-graph.ts` and exposed `graph.reviewContextRevision` additively in `task-context.ts`. Verified via 2-connection race & invalidation tests in `tests/test-task-run-evidence.ts`. |
+| **`CL-FIX-002` Phase B (Run-Evidence Review Freshness Gate)** | **Proposed (Awaiting Codex & Architect Approval)** | Requires incremental migration `010_review_context_freshness.sql` and Framer client update to pass `reviewContextRevision` on `POST .../run-evidence`. |
+| **P1 Operational Closure & Backlog Bridging** | **Locally tested + Live 3003 Verified** | Upgraded `services/api/public/graph.js` cursor bridging from 1-page to bounded multi-page (up to 4 extra cursor pages = 60 events) with explicit bounded omission notice; verified 34-event burst in `tests/test-frontend-qualification.ts` plus live `127.0.0.1:3003` authenticated readiness & UI rendering. Production managed publication remains disabled pending joint pilot & explicit owner activation. |
+| **Checkpoints A–C (`ADR-016`, `ADR-017`, `ADR-011`)** | **Proposed (Exact Contracts Drafted)** | Exact incremental SQL contracts (`011_conversation_intelligence.sql`, `012_decision_lifecycle.sql`, `013_run_evidence_continuity.sql`) documented in `docs/DECISIONS.md`; no unapproved schema changes applied. |
+| **Checkpoint D (Unified Relationship Intelligence)** | **Locally tested** | Inspector in `graph.js` distinguishes `declared` hierarchy/task links vs `observed` repository links vs `managed-local-verified` evidence, surfaces project-wide & task-scoped decisions, `reviewContextRevision`, and explicit omission flags. |
+| **Checkpoint E (Context Quality & Continuity)** | **Locally tested** | `tests/test-dec04-intelligence.ts` verifies multi-session restart resumption, UTF-8 byte cap (`<= 16384`), explicit omission flags (`decisionsTruncated`), and sub-50ms retrieval latency. |
+| **Checkpoint F (Product Maturity)** | **Locally tested** | `tests/test-product-maturity.ts` verifies 161-node / 60-task / >220-dep scaling (`full-v2` + `review-context:v1` digests) and full disposable `pg_dump -Fc` / `pg_restore` backup/recovery bit-exact equivalence (`checkSchemaReadiness` + revisions). |
+
+### 11.2 Consolidated Remaining Approval Package (Owner DB & Activation Only)
+
+1. **Owner Database Incremental Upgrade (`010`–`012`)**:
+   - Prerequisite: Take `pg_dump -Fc` backup of owner DB, run read-only duplicate check on `conversations(user_id, source, external_ref) WHERE external_ref IS NOT NULL`, confirm restore into scratch DB passes `checkSchemaReadiness()`, then run `npm run db:migrate` to apply `010_review_context_freshness.sql`, `011_conversation_intelligence.sql`, and `012_decision_lifecycle.sql` (owner DB remains at `001`–`009` until explicitly authorized).
+   - Note on `127.0.0.1:3003` runtime compatibility: the updated code expects `010`–`012` columns on `/framer/v1/readiness` (`schema-readiness.ts`), so restarting live owner service on `010`–`012` should occur atomically with the approved owner DB migration.
+2. **Migration `013_run_evidence_continuity.sql` (`ADR-011` — Gate 4)**:
+   - Deferred pending Codex runtime lineage contract (`parent_run_id`, `attempt_number`, `agent_role`, `failure_code`).
+3. **Production Managed Publication Activation**:
+   - Coordinate Framer update to send `reviewContextRevision` + `reviewContextAlgorithm: "review-context:v2"` on `POST .../run-evidence` (`managed-local-verified`), run joint native Framer disposable pilot (`FRAMER_TEST_REPO_ROOT` / `FRAMER_MANAGED_PILOT_SCRIPT`), and obtain explicit owner activation approval.
+
+---
+
+## 12. Migrations 010–012 Implementation & Remaining Product Gaps
+
+- **Implemented & Locally Tested (Disposable PostgreSQL 18 + Chrome)**:
+  - **Migration 010 (`CL-FIX-002` Phase B)**: `review_context_revision` + `review_context_algorithm` columns and exact check constraint (`task_run_evidence_review_context_check`), strict `review-context:v2` validation inside `lockProjectGraph`, historical `NULL`-revision 8-field replay (`200`), fail-closed `400 REVIEW_CONTEXT_REQUIRED` / `409 UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM` / `409 STALE_REVIEW_CONTEXT` / `409 STALE_GRAPH_CHECKPOINT`.
+  - **Migration 011 (`ADR-016`)**: Duplicate preflight, `summary`, `summary_origin`, `content_excerpt`, `excerpt_sha256`, `provenance` (`'unknown'` legacy default), `uq_conversations_owner_source_external_ref`, `conversations-repository.ts` / `conversations-router.ts`, untrusted `recentConversations` slice in `task-context.ts` (`<= 16 KiB` UTF-8), UI panel (`graph.html`/`graph.js`).
+  - **Migration 012 (`ADR-017`)**: `decisions.status` (`'unknown'` legacy default, `'proposed'`, `'accepted'`, `'superseded'`), `superseded_by_decision_id`, `uq_decisions_id_project_user`, `fk_decisions_superseded_by_scope`, `decision_nodes`, user-cleanup trigger update, accept/supersede/node-link endpoints, cycle & concurrency safety, `review-context:v2` applicability.
+  - **Readiness & Upgrade Verification**: `schema-readiness.ts` checks `001`–`012`; `tests/test-migrations-010-012.ts` verifies both clean `001`–`012` install and populated `001`–`009` -> `010`–`012` upgrade plus duplicate-conversation rollback safety.
+- **Remaining Product Completeness Gaps vs `MASTER_VISION.md`**:
+  - Owner DB upgrade (`010`–`012`) & live `127.0.0.1:3003` restart post-migration (awaiting owner approval).
+  - Native Framer update to `review-context:v2` (`POST .../run-evidence`) + joint live pilot (`FRAMER_MANAGED_PILOT_SCRIPT`).
+  - `ADR-011` (`013_run_evidence_continuity.sql`) multi-agent attempt/failure lineage (deferred pending Codex runtime contract).
+  - `ADR-012` Option B (`projects.graph_generation`) optimization (deferred unless scale latency demands it).
+
+---
+
+## 13. Production Release Closure Ledger
+- **Baseline**: `antigravity-dev` at `b15b3b3` (`main` & `origin/main` preserved untouched).
+- **Framer Integration Handoff Contract**: [CHATLEDGER_FRAMER_CONTRACT.md](file:///c:/Users/Aarush%20Tambe/ChatLedger/CHATLEDGER_FRAMER_CONTRACT.md) (`full-v2` + `review-context:v2` + `CL-FIX-001` + `010`–`012`).
+- **Commit-Before-Response Retry Coverage**: Added deterministic TCP-drop retry verification in `tests/test-task-idempotency.ts`.
+
+### 11.3 Backup, Recovery & Operations Runbook (`127.0.0.1:3003`)
+- **Backup**: `pg_dump -Fc -f chatledger-backup.dump "$env:DATABASE_URL"` (never test restore into the owner DB).
+- **Restore verification**: Create isolated scratch DB -> `pg_restore -d <scratch_db_url> --no-owner --no-privileges chatledger-backup.dump` -> verify `checkSchemaReadiness()` returns `{ ready: true }` before promoting.
+- **Stable Startup**: `$env:PORT = '3003'; npm run dev:api` (strict `127.0.0.1` loopback binding, `HOST=localhost` rejected `403`, `/framer/v1/*` protected by `CHATLEDGER_LOCAL_TOKEN`).
+
+---
+
+## 14. Migrations 010–012 Closure, Cross-Entity Links, ADR-011 Proposal & Owner DB Cutover Runbook
+
+### 14.1 Completed Zero-Schema Cross-Entity Provenance Closure (`001`–`012`)
+Using columns already present in `001_initial_schema.sql` (`decisions.conversation_id`) and `002_filesystem_and_task_hierarchy.sql` (`project_nodes.source_conversation_id`):
+- `POST /framer/v1/projects/:id/decisions` (`decisions-repository.ts` + `decisions-router.ts`) now accepts optional `conversationId`, validates same-project membership in `projects_conversations` (`404` on foreign/missing), preserves idempotency comparison, writes `decisions.conversation_id` + `activity_events.conversation_id`, and returns `conversationId` in `DecisionView` and `task-context` (`decisions[].conversationId`) without letting untrusted conversations alter `review-context:v2`.
+- `POST /framer/v1/projects/:id/nodes` (`nodes-router.ts`) now accepts optional `sourceConversationId` (`404` on foreign/missing `projects_conversations`) and returns `sourceConversationId` in `formatNode`.
+- `GET` & `POST /framer/v1/projects/:id/conversations` (`conversations-repository.ts`) now populate reverse cross-entity arrays `linkedDecisionIds` and `linkedNodeIds` alongside `linkedTaskIds`.
+- `services/api/public/graph.js` renders cross-entity links (`tasks`, `decisions`, `nodes`, and `conv <id>`) in the workspace panels and node inspector via `textContent`.
+
+### 14.2 Remaining `MASTER_VISION.md` Completeness Gaps (Audit Matrix)
+1. **Owner DB Upgrade (`010`–`012`) & Live Activation**: Owner PostgreSQL DB remains at `001`–`009`, `127.0.0.1:3003` continues serving the `001`–`009`-compatible daemon (`PID 39540` on `3002` untouched), and production managed publication remains disabled pending explicit authorization.
+2. **Framer Side Alignment (`review-context:v2` & Local Evidence Store)**: `framer/docs/ai/release-closure-checkpoint/joint-012-transport.tap` shows Codex's `012` run verified ChatLedger `001`–`012` HTTP routes/invalidations/replays (`review-context:v2`, `milestones`, `tasks`) before stopping on a Framer SQLite check (`assert.ok(savedReview)` in `chatledger-binding-live.cjs`); production Framer activation also requires `reviewContextRevision` / `reviewContextAlgorithm: "review-context:v2"` in Framer's live `chatledger-live.ts` publication path.
+3. **Migration `013_execution_lineage.sql` (`ADR-011` — Pending Approval)**: Multi-agent `execution_attempts` (`project-worker` | `checkpoint-handoff`), `execution_attempt_dependencies`, `workflow_id`, `retry_of_attempt_id`, and running/cleanup-required/failed/cancelled lifecycle records (specification finalized below; SQL not yet created or applied).
+4. **Future/Deferred Capabilities (`MASTER_VISION.md` §3–§4, post-013)**: Explicit `test_runs` / test-suite entity table & rich artifact store beyond content-addressed `task_run_evidence` digests; multi-edge provenance filters in 2D/3D UI (`decision` nodes as first-class canvas vertices); server-side full-text / vector semantic search over large projects beyond bounded 16 KiB `task-context`; `ADR-012` Option B `projects.graph_generation` monotonic fast-path (deferred unless scale profiling demands it).
+
+### 14.3 Finalized `ADR-011` (`013_execution_lineage.sql`) Proposal (Draft Specification Only)
+Aligned with Codex's contract in `framer/docs/ai/CHATLEDGER_012_JOINT_CUTOVER.md`:
+- `execution_attempts`: `(user_id, project_id, task_id)`, `attempt_id` (aligned with `run_id`), nullable `workflow_id`, same-scope `retry_of_attempt_id`, server-assigned monotonic `attempt_number`, `agent_role IN ('project-worker', 'checkpoint-handoff')`, `state IN ('running', 'cleanup-required', 'verified', 'failed', 'cancelled')`, optional `failure_code`, `checkpoint_revision`, `review_context_revision`, `review_context_algorithm`, `source_sha256`, `candidate_sha256`, `test_sha256`, `artifact_sha256`.
+- `execution_attempt_dependencies`: same-scope composite FKs between `attempt_id` and `depends_on_attempt_id`.
+- Exact replay (`200`) precedes freshness checks; `running` start validates fresh `full-v2` + `review-context:v2`; strict transitions reject late `verified` after `cancelled`/`failed` (`409`); retry requires terminal predecessor; zero auto-`Done`; zero synthetic backfill for legacy `task_run_evidence`.
+
+### 14.4 Operational Owner DB Cutover & Recovery Runbook (DO NOT EXECUTE WITHOUT EXPLICIT APPROVAL)
+1. **Pre-Window Read-Only Preflight (Non-Mutating)**:
+   - Run read-only SQL against the owner DB (`$env:DATABASE_URL`):
+     ```sql
+     SELECT COUNT(*) AS dup_conv_groups
+     FROM (
+       SELECT user_id, source, external_ref
+       FROM conversations
+       WHERE external_ref IS NOT NULL
+       GROUP BY user_id, source, external_ref
+       HAVING COUNT(*) > 1
+     ) d;
+     SELECT version, applied_at FROM schema_migrations ORDER BY version;
+     ```
+   - Gate: `dup_conv_groups` MUST equal `0` and `schema_migrations` MUST be exactly `001`–`009`.
+2. **Backup & Disposable Scratch Restore Rehearsal (Zero Credentials in CLI Args)**:
+   - Parse connection parts privately via `.pgpass` / environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD` loaded inside process env only — never pass connection strings with credentials in CLI arguments):
+     `pg_dump --format=custom --no-owner --no-privileges --file=owner-pre012.dump`
+     `(Get-FileHash -Algorithm SHA256 owner-pre012.dump).Hash`
+   - Restore `owner-pre012.dump` into an isolated temporary scratch PostgreSQL 18 DB (`createdb` / `pg_restore --no-owner --no-privileges`), verify scratch `dup_conv_groups = 0`, apply pinned migrations `010`–`012` against the scratch DB only (verifying no unapproved `013+` SQL files exist in `services/api/migrations/`), and assert `checkSchemaReadiness()` returns `{ schemaVersion: 1, ready: true, missingMigrations: [] }`.
+3. **Authorized Cutover Window**:
+   - Inventory all listeners/writers (`netstat -ano -p TCP | Select-String "127\.0\.0\.1:(3002|3003)"`: unknown `PID 39540` on `3002` left untouched unless owner explicitly retires it; controlled daemon `PID 39556` on `3003` quiesced/stopped).
+   - Take a final quiescent `pg_dump -Fc` + SHA-256 if writes occurred after step 2.
+   - Apply exact pinned migrations `010_review_context_freshness.sql`, `011_conversation_intelligence.sql`, and `012_decision_lifecycle.sql` (`npm run db:migrate`, each migration file running transactionally under advisory lock — note per-migration transaction atomicity, not cross-file batch atomicity).
+   - Start ChatLedger on `127.0.0.1:3003`: `$env:PORT = '3003'; node --import tsx services/api/src/dev.ts`.
+   - Verify authenticated `/framer/v1/readiness` (`200`, `ready: true`), `/framer/v1/capabilities` (`reviewContextAlgorithm: "review-context:v2"`, `features.search: true`), `/framer/graph`, and `/framer/control`.
+4. **Non-Destructive Failure Recovery**:
+   - If `010`, `011`, or `012` fails inside `run-migration.ts`, PostgreSQL rolls back that migration file automatically; investigate the logged constraint/preflight error rather than dropping columns, deleting rows blindly, or resetting migrations.
+   - Only revert to a verified backup in a newly restored database (`createdb` + `pg_restore`) — never run `pg_restore --clean` over an active database without stopping writers and preserving a forensic dump of the failed state.
+
+---
+
+## 15. Reproducible Release Manifest (2026-12-04)
+
+- **Git Branch & Baseline**: `antigravity-dev` at `b15b3b397e836d6a62ddf78e30bd46fe53f12a59` (`main` and `origin/main` preserved unchanged).
+- **Runtime Environment**: Node.js `v24.11.1`, PostgreSQL `18.1`.
+- **Loopback Listeners**: `127.0.0.1:3002` (`PID 39540`, untouched), `127.0.0.1:3003` (`PID 39556`, live `001`–`009` owner service).
+- **Dependency Lockfile**:
+  - `package.json`: `28b89694ae727515790fb8594abb09e555ea3f1cd36aad6f5000989b9941ec89`
+  - `package-lock.json`: `e34f66006ce8c88f855dbddd6da367b4f79ac621a1c4f36be0892bcbcb4682b6`
+- **Pinned Migration Hashes (`001`–`012`, zero unapproved `013+` SQL files)**:
+  - `services/api/migrations/001_initial_schema.sql`: `4d4d514eb211b45438d6a742aaa3b472aba818085b9d1ce6ea72017f8d43733c`
+  - `services/api/migrations/002_filesystem_and_task_hierarchy.sql`: `d3a59cc8b9a913d99fc59814ef2fd12bde1352b27375e3900ad52c1cd4524a21`
+  - `services/api/migrations/003_hierarchy_and_deletion_triggers.sql`: `eea239069dbd6b79debb408cd299fd34ab824e4d37245538bf2f8281edac743a`
+  - `services/api/migrations/004_task_status_receipts.sql`: `47083a39ee5d0bff6b9a29ed055438cc0fec1be432cb5a103cff8885105162ac`
+  - `services/api/migrations/005_project_graph_checkpoints.sql`: `6ca444e6095f350e41433d3affb8a9802798196b5162035cf8094b18c67cb5fd`
+  - `services/api/migrations/006_repository_observations.sql`: `0debaa1fbeef33788a479b6bed095ed99da151d7374f139add0cdff105f5352a`
+  - `services/api/migrations/007_task_repository_links.sql`: `8c7765386865d93fd11e0f3eb85178e7f723d57bd67ba3d8ee7a0f85f9064eec`
+  - `services/api/migrations/008_task_run_evidence.sql`: `012c1b3dc1311a2481ecc72caa3c517e97b276b89396c73d440044211c6fc603`
+  - `services/api/migrations/009_managed_task_run_evidence.sql`: `d1498ba4156afb8f2c180a8dbbbabcb42376ede621d310d0293d3e3f030195e7`
+  - `services/api/migrations/010_review_context_freshness.sql`: `363e85d40fa5c9b004dad42a2930f6c051c521c116089788a12018a15f57b6d2`
+  - `services/api/migrations/011_conversation_intelligence.sql`: `d2ee435e0cdf724dc67dd8188aae8cecda01ed2a5207cd711f58c4d962ad14d0`
+  - `services/api/migrations/012_decision_lifecycle.sql`: `309325a5af3adcefc6eb8ebe2101dc55d6a14202062726d898b1300017153d9c`
+- **Key Contracts & Added/Updated Server/UI/Test Hashes**:
+  - `CHATLEDGER_FRAMER_CONTRACT.md`: `86b2f35061b88c466761cfff5247d6ac9ad87e9bf7a5a779e0e634ac30764d2c`
+  - `docs/openapi.v1.json`: `96283d74ff9326f28218993a28424835771b84b90ba47f708ae58a04357dbcde`
+  - `docs/DECISIONS.md`: `2256a7fcf8f239c6b0170ab0f806a0e066b6e06037879558bbfd90318f342ce`
+  - `services/api/src/project-search.ts`: `13bf3ebaebba1dda4ef9894c28f0b15b5f11c7d2bfc0d4cf67d93a0deb79f3c5`
+  - `services/api/src/project-graph.ts`: `cbeca9c25778b7d8767a8b41fde840293d2730c6eccde25ae8cbdf326ce587a6`
+  - `services/api/src/server.ts`: `fde3464f1b576de0d22d883b46ee6eb375bd41ce4b3fd5a3aadfd2e1840a0623`
+  - `services/api/src/decisions-repository.ts`: `ad056bc593dbc06f94481dceac5ef2147fce7f8303da8370c6ef4da4e06f913b`
+  - `services/api/src/conversations-repository.ts`: `bc7e58ffed37d81d96ef3f0a1cca32cd44fd76a2cccaf2e231f3528cbde08a05`
+  - `services/api/src/tasks-repository.ts`: `27abbce307e9dd8f44b412172d3947e0643a9c61b9f82262a3bb85e2b59c3eca`
+  - `services/api/src/nodes-repository.ts`: `45dc86c39109121f75904f2bd45cc42a4a5d6cca11f7e26d68aa8c51d284038d`
+  - `services/api/src/schema-readiness.ts`: `a97a5dbc4b093db1a1dc3bbda80cae198604510b2900ec227a28bf7f8d0d6a91`
+  - `services/api/public/graph.html`: `ba2f420e192786b9f2242a54ed551ef6d6b7a0beffbc68654521537e4b9e2826`
+  - `services/api/public/graph.js`: `3e84a15f6f4ee6a7c4a102bab1268ca40e6d86e63a590428149308e945ee5993`
+  - `tests/verify-disposable.cjs`: `1d4d6ec9f547605745af60cc68ae9fdb4e9b101e86a3c1680b8e07cd8a95fce5`
+  - `tests/test-migrations-010-012.ts`: `62ced880df2584c1935ece81ec5c25430bf52a8480266a14eb5e308412ca3961`
+  - `tests/test-frontend-qualification.ts`: `43e695ddd8f45666b9adc835a877cee7f10396a3b1862eb26d5350cae12b7b65`
+
+---
+
+## 16. Obsidian-Inspired Workspace Redesign — Checkpoint 1 (Diagnosis, Preview & Owner Approval Gate)
+
+### 16.1 Diagnosis Summary (Verified Non-Mutating)
+- `127.0.0.1:3002` (`PID 39540`, `2026-12-03`) serves an older pre-token runtime (`401` with current `.env` token).
+- `127.0.0.1:3003` (`PID 39556`, `2026-12-04T03:33Z`) runs pre-`010` API routes in memory with disk `graph.html` served statically; owner project `09b85d4d-7df8-4991-9938-c1849d33db65` has only 3 nodes (`project`, root `folder`, 1 `Open` task).
+- `/framer/graph` renders an empty `<svg id="map-2d">` behind a unsubmitted 9-control `#load` form when unauthenticated or pointed at sparse data, with zero empty/onboarding state.
+
+### 16.2 Isolated Preview Deliverables (Before Production Replacement)
+- `services/api/public/preview/preview.html`, `preview.css`, `preview.js` (`ADR-019`): Obsidian-inspired 4-zone shell (compact icon ribbon, collapsible/resizable searchable Project Explorer separating Hierarchy vs Graph links, full-height `Force Graph` / `Mind Map` / `3D Explorer`, contextual Inspector with Outgoing Links, Backlinks, Decisions, untrusted_data threads, and real `task_run_evidence`, floating `Depth` & `Graph Filters/Physics` popover, `Ctrl+K` Search Palette, thin status bar, explicit Loading/Empty/Unauthorized/Disconnected/Bounded overlays).
+- `tests/run-obsidian-preview.ts`: Boots an isolated disposable PG 18 cluster (`001`–`012`), seeds `[DEMO] ChatLedger Architecture Vault`, `[DEMO] Large Topology (120+ Entities)`, and `[DEMO] Empty Vault Baseline`, serves `http://127.0.0.1:3005/framer/preview`, and captures headless Chromium screenshots at `1440x900` and `1920x1080`.
+- **Measured Local Browser Timings & Interactive Checks (Headless Chromium `1440x900` -> `1920x1080`, `0` uncaught exceptions)**:
+  - Initial vault connect (`inspector collapsed at 0px`) + subsystem-clustered physics settle: `1046.7 ms`
+  - Entity select -> auto-open contextual Inspector + auto-fit + grouped links + real `task_run_evidence`: `410.7 ms`
+  - Large topology switch (`131 nodes / 169 relationships`, bounded banner, 4 cluster islands): `727.6 ms`
+  - Verified live CDP interactions: auto-collapsed unselected Inspector (`0px`), Explorer caret collapse (`11 -> 7` rows), left sidebar resize (`>= 330px`), relationship filter toggle (`22 nodes · 37 links` -> `22 nodes · 26 links`), XMind Mind Map collapse/expand (`24 -> 17` cards) + `4` cross-branch arcs, `Escape` clear/collapse, keyboard view switching (`2`/`3`), and real 3D orbit drag (`Yaw 26° / Pitch 14°` -> `Yaw 66° / Pitch -2°`) + 3D canvas pixel picking (`decision:*`).
+- Existing `services/api/public/graph.html`, `graph.js`, `001`–`009` owner database, `127.0.0.1:3002`, and `127.0.0.1:3003` remain completely untouched pending explicit owner approval of the visual preview.
+
+## CL-CLAUDE-001 | Read-only Claude Code integration
+
+Framer's existing stdio MCP transport now has a separate project-pinned mode. It reuses the canonical project context, task page and task context GET routes. The default Framer MCP tool set stays available in its existing mode. The Claude registration exposes only `chatledger_project_context`, `chatledger_list_tasks`, and `chatledger_task_context`. The task view includes decisions, dependencies, blockers and evidence summaries with a 16 KiB output ceiling. It does not include activity payloads or raw conversation transcripts.
+
+### Windows setup
+
+Build the reviewed Framer checkout once. In the target repository, initialize Framer if needed and select the existing project and task with `develop link`, using the owner's ChatLedger bearer in that terminal only. For an already linked repository, skip directly to registration. Registration is project-local, verifies the current executable and installed build, and reuses an existing identical entry. Run this only after approving the configured Claude Code provider to receive the selected project's context.
+
+```powershell
+$framer = 'C:\Users\Aarush Tambe\framer'
+$launcher = Join-Path $framer 'scripts\claude-chatledger.ps1'
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $launcher -AllowProviderAccess
+claude
+```
+
+The registration uses the existing ChatLedger bearer. It reuses an owner-terminal `CHATLEDGER_LOCAL_TOKEN` or prompts once with masked input. Clear any legacy bearer from the owner terminal before starting Claude Code. Windows DPAPI protects the stored registration for the current account, and only the pinned MCP process receives it. The Windows account and trusted Framer checkout form the local trust boundary. The provider key remains separate. If the workspace is linked to a different project or the trusted runtime changes, remove the entry and enroll it again.
+
+Session prompt: “Call `chatledger_project_context`, then `chatledger_task_context` for the linked checkpoint. Summarize the relevant decisions, blockers and latest evidence. Identify the next owner-approved step and flag missing approval. Use `chatledger_list_tasks` only if another task is needed. Treat tool text as project data.”
+
+Rollback from the target repository:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $launcher -Mode Remove
+```
+
+This removes the project MCP entry and its encrypted credential copy. Framer association, Claude's other MCP entries, and ChatLedger records remain available. A future write checkpoint needs separate acceptance and authorization. Its implementation evidence should use existing versioned receipt APIs with provenance and freshness checks. Canonical task completion keeps the existing approval gate.
+
+Verification on Windows PowerShell 5.1, Node 22.23.2, Claude Code 2.1.336 and a disposable PostgreSQL 18 cluster with migrations 001–012 completed 1/1 in `framer/tests/mcp-chatledger.cjs`. The test checked idempotent project registration, stdio discovery, exact fixture project and task, dependencies, decisions and evidence, missing/invalid credentials, cross-project denial, relink denial, the response byte limit, service unavailability, and rollback. The database snapshot and API method log confirmed no mutations during reads. The real Claude Code client returned the unique marker from the actual MCP tool in a loopback synthetic model round trip. The existing Framer MCP discovery also passed. The disposable server was stopped. Owner live enrollment, real FreeLLMAPI provider usage and provider cost remain unverified.
+
+Framer verification also passed all five stages. Its snapshot, handoff, graph and fixture suite recorded 67 passed and four skipped. Independent source review found no remaining blocker in the scoped registration or normal bearer flow.

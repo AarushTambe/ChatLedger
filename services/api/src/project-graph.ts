@@ -1,8 +1,8 @@
-import type { PoolClient } from "pg";
+import type { ClientBase, PoolClient } from "pg";
 import { pool } from "./db";
 
 export async function lockProjectGraph(
-  client: PoolClient,
+  client: ClientBase,
   ...projectIds: (string | null | undefined)[]
 ): Promise<void> {
   const unique = [...new Set(projectIds.filter((id): id is string => Boolean(id)))];
@@ -80,6 +80,203 @@ export async function readFullProjectRevision(ownerId: string, projectId: string
     FROM project_scope p
   `, [ownerId, projectId]);
   return result.rows[0]?.full_revision;
+}
+
+export const REVIEW_CONTEXT_ALGORITHM = "review-context:v2" as const;
+
+/**
+ * Computes an authoritative SHA-256 digest (`chatledger:review-context:v2`) over every
+ * semantic review input for a task (task criteria/status/version, parent, subtasks,
+ * blockers/dependencies, task logical nodes + hierarchy descriptions, pinned repository
+ * links, applicable project/subsystem/task decisions including lifecycle status & supersession,
+ * and full-v2 graph digest), excluding volatile activity_events, task_run_evidence,
+ * untrusted conversations, and unrelated tasks' or subsystems' decisions.
+ */
+export async function readReviewContextRevision(
+  ownerId: string,
+  projectId: string,
+  taskId: string,
+  client?: PoolClient,
+  knownFullRevision?: string,
+): Promise<string | undefined> {
+  const db = client ?? pool;
+  const fullRevision = knownFullRevision ?? await readFullProjectRevision(ownerId, projectId, client);
+  if (!fullRevision) return undefined;
+
+  const result = await db.query<{ review_revision: string }>(`
+    WITH target_scope AS (
+      SELECT p.id AS project_id, p.user_id, p.name AS project_name, p.description AS project_description, p.updated_at AS project_updated_at,
+             t.id AS task_id, t.parent_task_id, t.title, t.description, t.acceptance_criteria, t.status, t.priority, t.version, t.updated_at
+      FROM projects p
+      JOIN tasks t ON t.project_id = p.id AND t.user_id = p.user_id
+      WHERE p.user_id = $1 AND p.id = $2 AND t.id = $3
+    ), parent_digest AS (
+      SELECT encode(sha256(convert_to(
+        jsonb_build_array(
+          'parent', pt.id, pt.title, pt.status, pt.version,
+          to_char(pt.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        )::text,
+        'UTF8'
+      )), 'hex') AS digest
+      FROM target_scope s
+      JOIN tasks pt ON pt.id = s.parent_task_id AND pt.user_id = s.user_id AND pt.project_id = s.project_id
+    ), subtask_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'subtask', st.id, st.title, st.status, st.version,
+            to_char(st.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY st.id ASC
+      ) AS digest
+      FROM tasks st
+      JOIN target_scope s ON st.user_id = s.user_id AND st.project_id = s.project_id AND st.parent_task_id = s.task_id
+    ), prereq_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'prereq', pr.id, pr.title, pr.status, pr.version,
+            to_char(pr.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            to_char(td.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY pr.id ASC
+      ) AS digest
+      FROM task_dependencies td
+      JOIN target_scope s ON td.task_id = s.task_id
+      JOIN tasks pr ON pr.id = td.depends_on_task_id AND pr.user_id = s.user_id AND pr.project_id = s.project_id
+    ), dependent_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'dependent', dt.id, dt.title, dt.status, dt.version,
+            to_char(dt.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            to_char(td.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY dt.id ASC
+      ) AS digest
+      FROM task_dependencies td
+      JOIN target_scope s ON td.depends_on_task_id = s.task_id
+      JOIN tasks dt ON dt.id = td.task_id AND dt.user_id = s.user_id AND dt.project_id = s.project_id
+    ), logical_node_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'task_node', tn.node_id, tn.relationship,
+            to_char(tn.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            pn.parent_id, pn.name, pn.node_type, pn.lifecycle_state, pn.relative_path,
+            pn.description, pn.metadata, pn.version,
+            to_char(pn.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY tn.node_id ASC
+      ) AS digest
+      FROM task_nodes tn
+      JOIN target_scope s ON tn.task_id = s.task_id AND tn.user_id = s.user_id
+      JOIN project_nodes pn ON pn.id = tn.node_id AND pn.user_id = s.user_id AND pn.project_id = s.project_id
+    ), node_semantic_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'node_sem', pn.id, pn.description, pn.metadata, pn.version,
+            to_char(pn.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY pn.id ASC
+      ) AS digest
+      FROM project_nodes pn
+      JOIN target_scope s ON pn.project_id = s.project_id AND pn.user_id = s.user_id
+      WHERE pn.lifecycle_state <> 'archived'
+    ), repo_link_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'repo_link', l.id, l.repository_id, l.selection_id, l.node_id, l.evidence_note,
+            o.source_revision,
+            to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY l.id ASC
+      ) AS digest
+      FROM task_repository_links l
+      JOIN target_scope s ON l.user_id = s.user_id AND l.project_id = s.project_id AND l.task_id = s.task_id
+      JOIN repository_graph_observations o
+        ON o.user_id = l.user_id AND o.project_id = l.project_id
+       AND o.repository_id = l.repository_id AND o.selection_id = l.selection_id
+    ), decision_digests AS (
+      SELECT string_agg(
+        encode(sha256(convert_to(
+          jsonb_build_array(
+            'decision', d.id, d.task_id, d.status, d.superseded_by_decision_id,
+            d.title, d.rationale, d.details,
+            to_char(d.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            COALESCE(
+              (
+                SELECT array_agg(dn.node_id ORDER BY dn.node_id ASC)
+                FROM decision_nodes dn
+                WHERE dn.decision_id = d.id AND dn.user_id = s.user_id AND dn.project_id = s.project_id
+              ),
+              ARRAY[]::uuid[]
+            )
+          )::text,
+          'UTF8'
+        )), 'hex'),
+        '' ORDER BY d.id ASC
+      ) AS digest
+      FROM decisions d
+      JOIN target_scope s ON d.user_id = s.user_id AND d.project_id = s.project_id
+      WHERE d.task_id = s.task_id
+         OR (
+           d.task_id IS NULL
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM decision_nodes dn
+               WHERE dn.decision_id = d.id AND dn.user_id = s.user_id AND dn.project_id = s.project_id
+             )
+             OR EXISTS (
+               SELECT 1
+               FROM decision_nodes dn
+               JOIN task_nodes tn
+                 ON tn.node_id = dn.node_id AND tn.user_id = s.user_id AND tn.task_id = s.task_id
+               WHERE dn.decision_id = d.id AND dn.user_id = s.user_id AND dn.project_id = s.project_id
+             )
+           )
+         )
+    )
+    SELECT encode(sha256(convert_to(
+      'chatledger:review-context:v2|' ||
+      $4 || '|' ||
+      encode(sha256(convert_to(
+        jsonb_build_array(
+          'scope', s.project_id, s.project_name, s.project_description,
+          to_char(s.project_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          s.task_id, s.parent_task_id, s.title, s.description, s.acceptance_criteria,
+          s.status, s.priority, s.version,
+          to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        )::text,
+        'UTF8'
+      )), 'hex') || '|' ||
+      COALESCE((SELECT digest FROM parent_digest), '') || '|' ||
+      COALESCE((SELECT digest FROM subtask_digests), '') || '|' ||
+      COALESCE((SELECT digest FROM prereq_digests), '') || '|' ||
+      COALESCE((SELECT digest FROM dependent_digests), '') || '|' ||
+      COALESCE((SELECT digest FROM logical_node_digests), '') || '|' ||
+      COALESCE((SELECT digest FROM node_semantic_digests), '') || '|' ||
+      COALESCE((SELECT digest FROM repo_link_digests), '') || '|' ||
+      COALESCE((SELECT digest FROM decision_digests), ''),
+      'UTF8'
+    )), 'hex') AS review_revision
+    FROM target_scope s
+  `, [ownerId, projectId, taskId, fullRevision]);
+  return result.rows[0]?.review_revision;
 }
 
 export async function readProjectGraph(ownerId: string, projectId: string, client?: PoolClient) {

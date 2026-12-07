@@ -62,6 +62,254 @@ export interface CreateTaskOptions {
   acceptanceCriteria?: string | null;
 }
 
+export interface CreateTaskInput {
+  title: string;
+  description?: string | null;
+  acceptanceCriteria?: string | null;
+  priority?: TaskPriority | null;
+  parentTaskId?: string | null;
+}
+
+export type CreateTaskIdempotentResult =
+  | { state: "created" | "replayed"; task: Task }
+  | { state: "conflict"; error: string }
+  | { state: "project_not_found" }
+  | { state: "parent_not_found" }
+  | { state: "busy" };
+
+interface TaskCreatedReceiptPayload {
+  idempotency_v?: unknown;
+  idempotency_key?: unknown;
+  title?: unknown;
+  description?: unknown;
+  acceptance_criteria?: unknown;
+  priority?: unknown;
+  parent_task_id?: unknown;
+  status?: unknown;
+  version?: unknown;
+  created_at?: unknown;
+  updated_at?: unknown;
+}
+
+function isIsoDateString(value: unknown): value is string {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value));
+}
+
+function buildReplayedTaskReceipt(
+  userId: string,
+  projectId: string,
+  taskId: string,
+  payload: TaskCreatedReceiptPayload,
+): Task | undefined {
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    payload.idempotency_v !== 2 ||
+    typeof payload.title !== "string" ||
+    !Object.hasOwn(payload, "description") ||
+    (payload.description !== null && typeof payload.description !== "string") ||
+    !Object.hasOwn(payload, "acceptance_criteria") ||
+    (payload.acceptance_criteria !== null && typeof payload.acceptance_criteria !== "string") ||
+    typeof payload.priority !== "string" ||
+    !["low", "medium", "high", "urgent"].includes(payload.priority) ||
+    !Object.hasOwn(payload, "parent_task_id") ||
+    (payload.parent_task_id !== null && typeof payload.parent_task_id !== "string") ||
+    typeof payload.status !== "string" ||
+    !validStatuses.includes(payload.status as TaskStatus) ||
+    typeof payload.version !== "number" ||
+    !Number.isInteger(payload.version) ||
+    !isIsoDateString(payload.created_at) ||
+    !isIsoDateString(payload.updated_at)
+  ) {
+    return undefined;
+  }
+
+  return {
+    id: taskId,
+    user_id: userId,
+    project_id: projectId,
+    parent_task_id: payload.parent_task_id as string | null,
+    title: payload.title,
+    description: payload.description as string | null,
+    acceptance_criteria: payload.acceptance_criteria as string | null,
+    status: payload.status as TaskStatus,
+    priority: payload.priority as TaskPriority,
+    due_at: null,
+    version: payload.version,
+    created_at: new Date(payload.created_at),
+    updated_at: new Date(payload.updated_at),
+  };
+}
+
+export async function createTaskIdempotent(
+  userId: string,
+  projectId: string,
+  input: CreateTaskInput,
+  idempotencyKey?: string,
+): Promise<CreateTaskIdempotentResult> {
+  const cleanTitle = input.title.trim();
+  if (!userId) throw new Error("A user ID is required.");
+  if (!projectId) throw new Error("A project ID is required.");
+  if (!cleanTitle) throw new Error("Task title cannot be empty.");
+
+  const description = input.description ?? null;
+  const acceptanceCriteria = input.acceptanceCriteria ?? null;
+  const priority = input.priority ?? "medium";
+  const parentTaskId = input.parentTaskId ?? null;
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
+
+    if (idempotencyKey) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        `task-create:${userId}:${projectId}:${idempotencyKey}`,
+      ]);
+
+      const prior = await client.query<{
+        entity_id: string;
+        payload: TaskCreatedReceiptPayload;
+      }>(
+        `SELECT entity_id, payload
+         FROM activity_events
+         WHERE user_id = $1
+           AND project_id = $2
+           AND event_type = 'task.created'
+           AND payload ->> 'idempotency_key' = $3
+         LIMIT 1`,
+        [userId, projectId, idempotencyKey],
+      );
+
+      const prev = prior.rows[0];
+      if (prev) {
+        const original = buildReplayedTaskReceipt(userId, projectId, prev.entity_id, prev.payload);
+        if (!original) {
+          await client.query("ROLLBACK");
+          return {
+            state: "conflict",
+            error: "Legacy idempotency receipt cannot prove payload equivalence.",
+          };
+        }
+        if (
+          original.title !== cleanTitle ||
+          original.description !== description ||
+          original.acceptance_criteria !== acceptanceCriteria ||
+          original.priority !== priority ||
+          original.parent_task_id !== parentTaskId
+        ) {
+          await client.query("ROLLBACK");
+          return {
+            state: "conflict",
+            error: "Idempotency-Key conflict: task creation payload differs from original request.",
+          };
+        }
+
+        const stillExists = await client.query(
+          `SELECT 1 FROM tasks WHERE id = $1 AND user_id = $2 AND project_id = $3`,
+          [prev.entity_id, userId, projectId],
+        );
+        if (stillExists.rowCount === 0) {
+          await client.query("ROLLBACK");
+          return {
+            state: "conflict",
+            error: "Original task for Idempotency-Key is no longer present.",
+          };
+        }
+
+        await client.query("COMMIT");
+        return { state: "replayed", task: original };
+      }
+    }
+
+    await lockProjectGraph(client, projectId);
+
+    const projectCheck = await client.query(
+      "SELECT 1 FROM projects WHERE id = $1 AND user_id = $2",
+      [projectId, userId],
+    );
+    if (projectCheck.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return { state: "project_not_found" };
+    }
+
+    if (parentTaskId) {
+      const parentCheck = await client.query(
+        "SELECT 1 FROM tasks WHERE id = $1 AND user_id = $2 AND project_id = $3",
+        [parentTaskId, userId, projectId],
+      );
+      if (parentCheck.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return { state: "parent_not_found" };
+      }
+    }
+
+    const result = await client.query<Task>(
+      `INSERT INTO tasks (
+         user_id,
+         project_id,
+         parent_task_id,
+         title,
+         description,
+         acceptance_criteria,
+         priority
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [
+        userId,
+        projectId,
+        parentTaskId,
+        cleanTitle,
+        description,
+        acceptanceCriteria,
+        priority,
+      ],
+    );
+
+    const task = result.rows[0];
+
+    await client.query(
+      `INSERT INTO activity_events
+         (user_id, project_id, task_id, event_type, entity_type, entity_id, payload)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+      [
+        userId,
+        task.project_id,
+        task.id,
+        "task.created",
+        "task",
+        task.id,
+        JSON.stringify({
+          title: task.title,
+          description: task.description,
+          acceptance_criteria: task.acceptance_criteria,
+          status: task.status,
+          priority: task.priority,
+          parent_task_id: task.parent_task_id,
+          version: task.version,
+          created_at: task.created_at.toISOString(),
+          updated_at: task.updated_at.toISOString(),
+          ...(idempotencyKey ? { idempotency_v: 2, idempotency_key: idempotencyKey } : {}),
+        }),
+      ],
+    );
+
+    await client.query("COMMIT");
+    return { state: "created", task };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code === "55P03" || code === "40P01" || code === "57014") {
+      return { state: "busy" };
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function createTask(
   userId: string,
   title: string,
@@ -82,6 +330,7 @@ export async function createTask(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
     if (projectId) {
       await lockProjectGraph(client, projectId);
     }
@@ -124,8 +373,14 @@ export async function createTask(
         task.id,
         JSON.stringify({
           title: task.title,
+          description: task.description,
+          acceptance_criteria: task.acceptance_criteria,
           status: task.status,
+          priority: task.priority,
           parent_task_id: task.parent_task_id,
+          version: task.version,
+          created_at: task.created_at.toISOString(),
+          updated_at: task.updated_at.toISOString(),
         }),
       ],
     );
@@ -168,6 +423,16 @@ export async function linkTaskToNode(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
+
+    const taskScope = await client.query<{ project_id: string | null }>(
+      "SELECT project_id FROM tasks WHERE id = $1 AND user_id = $2",
+      [taskId, userId],
+    );
+    const projectId = taskScope.rows[0]?.project_id ?? null;
+    if (projectId) {
+      await lockProjectGraph(client, projectId);
+    }
 
     const result = await client.query<TaskNodeLink>(
       `INSERT INTO task_nodes (task_id, node_id, user_id, relationship)
@@ -184,6 +449,9 @@ export async function linkTaskToNode(
       "SELECT project_id FROM tasks WHERE id = $1 AND user_id = $2",
       [taskId, userId],
     );
+    if ((taskRow.rows[0]?.project_id ?? null) !== projectId) {
+      throw new Error("Task project scope changed concurrently.");
+    }
 
     await client.query(
       `INSERT INTO activity_events
@@ -203,7 +471,7 @@ export async function linkTaskToNode(
     await client.query("COMMIT");
     return link;
   } catch (error) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw error;
   } finally {
     client.release();
@@ -219,6 +487,16 @@ export async function unlinkTaskFromNode(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
+
+    const taskScope = await client.query<{ project_id: string | null }>(
+      "SELECT project_id FROM tasks WHERE id = $1 AND user_id = $2",
+      [taskId, userId],
+    );
+    const projectId = taskScope.rows[0]?.project_id ?? null;
+    if (projectId) {
+      await lockProjectGraph(client, projectId);
+    }
 
     const delResult = await client.query(
       `DELETE FROM task_nodes
@@ -235,6 +513,9 @@ export async function unlinkTaskFromNode(
       "SELECT project_id FROM tasks WHERE id = $1 AND user_id = $2",
       [taskId, userId],
     );
+    if ((taskRow.rows[0]?.project_id ?? null) !== projectId) {
+      throw new Error("Task project scope changed concurrently.");
+    }
 
     await client.query(
       `INSERT INTO activity_events
@@ -251,7 +532,7 @@ export async function unlinkTaskFromNode(
     await client.query("COMMIT");
     return true;
   } catch (error) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     throw error;
   } finally {
     client.release();
@@ -306,6 +587,7 @@ export async function addTaskDependency(
 
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
 
     const initialTasks = await client.query<{
       id: string;
@@ -405,6 +687,53 @@ export async function addTaskDependency(
   }
 }
 
+export async function removeTaskDependency(
+  userId: string,
+  projectId: string,
+  taskId: string,
+  dependsOnTaskId: string,
+): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
+    await lockProjectGraph(client, projectId);
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtext('task_dependencies'), hashtext($1))",
+      [userId],
+    );
+    const check = await client.query(
+      "SELECT 1 FROM tasks WHERE user_id = $1 AND project_id = $2 AND id = $3",
+      [userId, projectId, taskId],
+    );
+    if (check.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    const del = await client.query(
+      "DELETE FROM task_dependencies WHERE task_id = $1 AND depends_on_task_id = $2",
+      [taskId, dependsOnTaskId],
+    );
+    if ((del.rowCount ?? 0) === 0) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    await client.query(
+      `INSERT INTO activity_events
+         (user_id, project_id, task_id, event_type, entity_type, entity_id, payload)
+       VALUES ($1, $2, $3, 'task.dependency_removed', 'task', $3, $4::jsonb)`,
+      [userId, projectId, taskId, JSON.stringify({ depends_on_task_id: dependsOnTaskId })],
+    );
+    await client.query("COMMIT");
+    return true;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function listTaskDependencies(
   userId: string,
   taskId: string,
@@ -445,6 +774,7 @@ export async function updateTaskStatus(
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '1500ms'");
     const task = await changeTaskStatus(client, userId, taskId, expectedVersion, newStatus);
     await client.query("COMMIT");
     return task;

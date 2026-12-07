@@ -10,14 +10,20 @@ import { parseRunEvidence } from "../services/api/src/task-run-evidence-format";
 
 const checkpointRevision = "a".repeat(64);
 const artifactSha256 = "b".repeat(64);
+const reviewContextRevision = "9".repeat(64);
 const input = { runId: randomUUID(), mode: "assisted-user-reported", outcome: "completed", checkpointRevision, artifactSha256 };
-const managedInput = {
+const managedLegacyInput = {
   ...input,
   runId: randomUUID(),
   mode: "managed-local-verified",
   sourceSha256: "d".repeat(64),
   candidateSha256: "e".repeat(64),
   testSha256: "f".repeat(64),
+};
+const managedInput = {
+  ...managedLegacyInput,
+  reviewContextRevision,
+  reviewContextAlgorithm: "review-context:v2",
 };
 
 test("run evidence format admits only explicit bounded metadata for each provenance", () => {
@@ -29,6 +35,11 @@ test("run evidence format admits only explicit bounded metadata for each provena
   assert.equal(parseRunEvidence({ ...input, checkpointRevision: artifactSha256.toUpperCase() }), undefined);
   assert.equal(parseRunEvidence({ ...input, transcript: "unexpected" }), undefined);
   assert.deepEqual(parseRunEvidence(managedInput), managedInput);
+  assert.deepEqual(parseRunEvidence(managedLegacyInput), {
+    ...managedLegacyInput,
+    reviewContextRevision: null,
+    reviewContextAlgorithm: null,
+  });
   for (const update of [
     { mode: "fixture" },
     { mode: "assisted-user-reported" },
@@ -37,6 +48,10 @@ test("run evidence format admits only explicit bounded metadata for each provena
     { sourceSha256: undefined },
     { candidateSha256: "unverified" },
     { testSha256: managedInput.testSha256.toUpperCase() },
+    { reviewContextRevision: "bad" },
+    { reviewContextAlgorithm: "review-context:v99" },
+    { reviewContextRevision: undefined },
+    { reviewContextAlgorithm: undefined },
     { stdout: "raw result" },
   ]) assert.equal(parseRunEvidence({ ...managedInput, ...update }), undefined);
 });
@@ -101,13 +116,36 @@ test("task run evidence is scoped, bounded, idempotent and audited atomically", 
   assert.equal(staleManaged.status, 409);
   assert.equal((await staleManaged.json()).code, "STALE_GRAPH_CHECKPOINT");
 
+  // Missing reviewContextRevision on new managed submission fails closed (400 REVIEW_CONTEXT_REQUIRED).
+  const missingRevRes = await post({ ...managedLegacyInput, checkpointRevision });
+  assert.equal(missingRevRes.status, 400);
+  assert.equal((await missingRevRes.json()).code, "REVIEW_CONTEXT_REQUIRED");
+
+  // Unsupported/obsolete reviewContextAlgorithm fails closed (409 UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM).
+  const oldAlgRes = await post({ ...managedInput, reviewContextAlgorithm: "review-context:v1" });
+  assert.equal(oldAlgRes.status, 409);
+  assert.equal((await oldAlgRes.json()).code, "UNSUPPORTED_REVIEW_CONTEXT_ALGORITHM");
+
+  const { readReviewContextRevision, REVIEW_CONTEXT_ALGORITHM } = await import("../services/api/src/project-graph");
   const checkpointResponse = await fetch(`${origin}/framer/v1/projects/${project}/checkpoints`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(checkpointResponse.status, 200);
   const { revision: liveCheckpointRevision } = await checkpointResponse.json();
-  const liveManagedInput = { ...managedInput, checkpointRevision: liveCheckpointRevision };
+  const liveReviewContextRevision = await readReviewContextRevision(owner, project, task, undefined, liveCheckpointRevision);
+  assert.ok(liveReviewContextRevision);
+  const liveManagedInput = {
+    ...managedInput,
+    checkpointRevision: liveCheckpointRevision,
+    reviewContextRevision: liveReviewContextRevision,
+    reviewContextAlgorithm: REVIEW_CONTEXT_ALGORITHM,
+  };
+
+  // Current checkpointRevision + stale reviewContextRevision -> 409 STALE_REVIEW_CONTEXT.
+  const staleReviewRes = await post({ ...liveManagedInput, reviewContextRevision: "1".repeat(64) });
+  assert.equal(staleReviewRes.status, 409);
+  assert.equal((await staleReviewRes.json()).code, "STALE_REVIEW_CONTEXT");
 
   assert.equal((await post({ ...liveManagedInput, checkpointRevision: siblingRevision })).status, 404);
   assert.equal((await post({ ...input, mode: "managed-local-verified" })).status, 400);
@@ -117,6 +155,7 @@ test("task run evidence is scoped, bounded, idempotent and audited atomically", 
   assert.deepEqual(managed, { ...liveManagedInput, createdAt: managed.createdAt });
   assert.deepEqual(managedReplay, managed);
   assert.equal((await post({ ...liveManagedInput, testSha256: artifactSha256 })).status, 409);
+  assert.equal((await post({ ...liveManagedInput, reviewContextRevision: "2".repeat(64) })).status, 409);
   assert.equal((await post({ ...input, runId: liveManagedInput.runId })).status, 409);
   assert.deepEqual((await (await get()).json()).evidence.find((row: { runId: string }) => row.runId === managed.runId), managed);
   assert.deepEqual((await pool.query(`
@@ -125,7 +164,22 @@ test("task run evidence is scoped, bounded, idempotent and audited atomically", 
     mode: liveManagedInput.mode, outcome: liveManagedInput.outcome, checkpoint_revision: liveCheckpointRevision,
     artifact_sha256: artifactSha256, source_sha256: liveManagedInput.sourceSha256,
     candidate_sha256: liveManagedInput.candidateSha256, test_sha256: liveManagedInput.testSha256,
+    review_context_revision: liveReviewContextRevision, review_context_algorithm: REVIEW_CONTEXT_ALGORITHM,
   } }]);
+
+  // Historical pre-010 receipt (review_context_revision IS NULL) replays cleanly with 8-field payload even after mutations.
+  const legacyPre010RunId = randomUUID();
+  await pool.query(`
+    INSERT INTO task_run_evidence (user_id, project_id, task_id, run_id, mode, outcome, checkpoint_revision, artifact_sha256, source_sha256, candidate_sha256, test_sha256)
+    VALUES ($1, $2, $3, $4, 'managed-local-verified', 'completed', $5, $6, $7, $8, $9)
+  `, [owner, project, task, legacyPre010RunId, checkpointRevision, artifactSha256,
+    managedLegacyInput.sourceSha256, managedLegacyInput.candidateSha256, managedLegacyInput.testSha256]);
+  const legacyReplayRes = await post({ ...managedLegacyInput, runId: legacyPre010RunId });
+  assert.equal(legacyReplayRes.status, 200);
+  const legacyReplayBody = await legacyReplayRes.json();
+  assert.equal("reviewContextRevision" in legacyReplayBody, false);
+  // Adding a new reviewContextRevision on replay of a legacy null-revision receipt conflicts (409).
+  assert.equal((await post({ ...liveManagedInput, runId: legacyPre010RunId, checkpointRevision })).status, 409);
   await assert.rejects(pool.query(`
     INSERT INTO task_run_evidence (user_id, project_id, task_id, run_id, mode, outcome, checkpoint_revision, artifact_sha256)
     VALUES ($1,$2,$3,gen_random_uuid(),'managed-local-verified','completed',$4,$5)
@@ -282,7 +336,10 @@ test("atomic managed evidence publication serializes with graph mutations across
     return (await res.json()).revision;
   }
 
-  async function publishManaged(runId: string, rev: string, taskId = taskA.id, projectId = project.id) {
+  const { readReviewContextRevision, REVIEW_CONTEXT_ALGORITHM } = await import("../services/api/src/project-graph");
+
+  async function publishManaged(runId: string, rev: string, taskId = taskA.id, projectId = project.id, explicitReviewRev?: string) {
+    const reviewRev = explicitReviewRev ?? (await readReviewContextRevision(ownerId, projectId, taskId)) ?? "0".repeat(64);
     return fetch(`${origin}/framer/v1/projects/${projectId}/tasks/${taskId}/run-evidence`, {
       method: "POST",
       headers,
@@ -295,6 +352,8 @@ test("atomic managed evidence publication serializes with graph mutations across
         sourceSha256: "d".repeat(64),
         candidateSha256: "e".repeat(64),
         testSha256: "f".repeat(64),
+        reviewContextRevision: reviewRev,
+        reviewContextAlgorithm: REVIEW_CONTEXT_ALGORITHM,
       }),
     });
   }
@@ -345,6 +404,8 @@ test("atomic managed evidence publication serializes with graph mutations across
 
   // 2. Publisher-first: publisher holds project_graph lock, writer waits, publisher commits, writer advances graph, exact replay succeeds.
   const rev2 = await checkpoint();
+  const pubReviewRev2 = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.ok(pubReviewRev2);
   const pubFirstRunId = randomUUID();
   await observer.query("SELECT pg_advisory_lock(hashtext('test-pub-barrier'))");
   await pool.query(`
@@ -358,7 +419,7 @@ test("atomic managed evidence publication serializes with graph mutations across
     FOR EACH ROW EXECUTE FUNCTION fixture_pause_evidence_insert()
   `);
   try {
-    const pubFirstPromise = publishManaged(pubFirstRunId, rev2);
+    const pubFirstPromise = publishManaged(pubFirstRunId, rev2, taskA.id, project.id, pubReviewRev2);
     // Wait until publisher is blocked on test-pub-barrier (meaning it already holds chatledger:project_graph lock).
     const pubPid = await waitForAdvisoryWaiter(observerPid);
     await writer.query("BEGIN");
@@ -376,7 +437,7 @@ test("atomic managed evidence publication serializes with graph mutations across
     await writer.query("COMMIT");
 
     // Exact replay after graph mutated still returns 200 with original receipt and no duplicate audit.
-    const replayRes = await publishManaged(pubFirstRunId, rev2);
+    const replayRes = await publishManaged(pubFirstRunId, rev2, taskA.id, project.id, pubReviewRev2);
     assert.equal(replayRes.status, 200);
     assert.deepEqual(await replayRes.json(), pubFirstReceipt);
     assert.equal((await observer.query("SELECT 1 FROM activity_events WHERE entity_id = $1", [pubFirstRunId])).rowCount, 1);
@@ -416,7 +477,13 @@ test("atomic managed evidence publication serializes with graph mutations across
 
   // 6. Representative mutation families invalidate checkpoint, while excluded writes do not.
   const excludedRev = await checkpoint();
+  const excludedReviewRev = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.ok(excludedReviewRev);
   await linkTaskToNode(ownerId, taskA.id, rootNode.id, "target");
+  // Linking a logical node leaves full-v2 checkpointRevision unchanged, but MUST invalidate review-context:v2 with 409 STALE_REVIEW_CONTEXT!
+  const postLinkStaleReview = await publishManaged(randomUUID(), excludedRev, taskA.id, project.id, excludedReviewRev);
+  assert.equal(postLinkStaleReview.status, 409);
+  assert.equal((await postLinkStaleReview.json()).code, "STALE_REVIEW_CONTEXT");
   assert.equal((await publishManaged(randomUUID(), excludedRev)).status, 200);
 
   const node = await createNode({ userId: ownerId, projectId: project.id, parentId: rootNode.id, nodeType: "file", name: "spec.md" });
@@ -507,9 +574,10 @@ test("atomic managed evidence publication serializes with graph mutations across
   const partialRev = await checkpoint(partialProject.id);
   t.diagnostic(`Large project (86 nodes, 45 tasks, >160 deps) checkpoint took ${(performance.now() - startDigest).toFixed(1)}ms`);
 
-  // Hidden/out-of-limit task publishes cleanly against authoritative full-v2 checkpoint.
+  // Hidden/out-of-limit task publishes cleanly against authoritative full-v2 + review-context:v2.
   const hiddenRunId = randomUUID();
-  const partialRes = await publishManaged(hiddenRunId, partialRev, oldestPartialTaskId, partialProject.id);
+  const hiddenReviewRev = (await readReviewContextRevision(ownerId, partialProject.id, oldestPartialTaskId))!;
+  const partialRes = await publishManaged(hiddenRunId, partialRev, oldestPartialTaskId, partialProject.id, hiddenReviewRev);
   assert.equal(partialRes.status, 200);
 
   // Mutating the hidden/out-of-limit task invalidates the full-v2 checkpoint.
@@ -519,9 +587,83 @@ test("atomic managed evidence publication serializes with graph mutations across
   assert.equal((await staleHiddenRes.json()).code, "STALE_GRAPH_CHECKPOINT");
 
   // Exact replay of hiddenRunId still succeeds after hidden mutation.
-  assert.equal((await publishManaged(hiddenRunId, partialRev, oldestPartialTaskId, partialProject.id)).status, 200);
+  assert.equal((await publishManaged(hiddenRunId, partialRev, oldestPartialTaskId, partialProject.id, hiddenReviewRev)).status, 200);
 
-  // 8. Supported deletion cascade cleans checkpoints and evidence cleanly.
+  // 8. CL-FIX-002: semantic review-context:v2 revision & atomic 2-connection enforcement on POST /run-evidence.
+  const { createDecision } = await import("../services/api/src/decisions-repository");
+
+  const startRevCtx = performance.now();
+  const largeRevCtx = await readReviewContextRevision(ownerId, partialProject.id, oldestPartialTaskId);
+  assert.match(largeRevCtx ?? "", /^[a-f0-9]{64}$/);
+  t.diagnostic(`Large project review-context revision took ${(performance.now() - startRevCtx).toFixed(1)}ms`);
+
+  const ctxCheckRes = await fetch(`${origin}/framer/v1/projects/${partialProject.id}/tasks/${oldestPartialTaskId}/context`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(ctxCheckRes.status, 200);
+  const ctxCheckJson = await ctxCheckRes.json();
+  assert.equal(ctxCheckJson.graph.revision, (await checkpoint(partialProject.id)));
+  assert.equal(ctxCheckJson.graph.reviewContextRevision, largeRevCtx);
+
+  const rCtx0 = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.match(rCtx0 ?? "", /^[a-f0-9]{64}$/);
+
+  // Volatile activity milestone and fixture evidence must NOT change reviewContextRevision.
+  const msRes = await fetch(`${origin}/framer/v1/projects/${project.id}/tasks/${taskA.id}/milestones`, {
+    method: "POST",
+    headers: { ...headers, "Idempotency-Key": "volatile-ms-check-0001" },
+    body: JSON.stringify({ milestone: "heartbeat", summary: "volatile check" }),
+  });
+  assert.equal(msRes.status, 201);
+  assert.equal(await readReviewContextRevision(ownerId, project.id, taskA.id), rCtx0);
+
+  const curFull = await checkpoint();
+  const fixRes = await fetch(`${origin}/framer/v1/projects/${project.id}/tasks/${taskA.id}/run-evidence`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ runId: randomUUID(), mode: "fixture", outcome: "completed", checkpointRevision: curFull, artifactSha256 }),
+  });
+  assert.equal(fixRes.status, 200);
+  assert.equal(await readReviewContextRevision(ownerId, project.id, taskA.id), rCtx0);
+
+  // Sibling-task decision must NOT invalidate taskA's reviewContextRevision.
+  await createDecision(ownerId, project.id, { title: "TaskB-only decision", taskId: taskB.id });
+  assert.equal(await readReviewContextRevision(ownerId, project.id, taskA.id), rCtx0);
+
+  // Project-wide decision MUST participate in lockProjectGraph and invalidate reviewContextRevision atomically against concurrent publishManaged -> 409 STALE_REVIEW_CONTEXT.
+  const revBeforeDec = await checkpoint();
+  const raceReviewRunId = randomUUID();
+  await writer.query("BEGIN");
+  await lockProjectGraph(writer, project.id);
+  const decPromise = fetch(`${origin}/framer/v1/projects/${project.id}/decisions`, {
+    method: "POST",
+    headers: { ...headers, "Idempotency-Key": "race-decision-lock-0001" },
+    body: JSON.stringify({ title: "Project-wide constraint", rationale: "Must serialize" }),
+  });
+  const blockedDecPid = await waitForAdvisoryWaiter(writerPid);
+  assert.notEqual(blockedDecPid, writerPid);
+  await writer.query("COMMIT");
+  assert.equal((await decPromise).status, 201);
+  const staleAfterDecRes = await publishManaged(raceReviewRunId, revBeforeDec, taskA.id, project.id, rCtx0!);
+  assert.equal(staleAfterDecRes.status, 409);
+  assert.equal((await staleAfterDecRes.json()).code, "STALE_REVIEW_CONTEXT");
+  assert.equal((await observer.query("SELECT 1 FROM task_run_evidence WHERE run_id = $1", [raceReviewRunId])).rowCount, 0);
+  const rCtx1 = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.notEqual(rCtx1, rCtx0);
+
+  // Task acceptance_criteria update and logical node link MUST invalidate reviewContextRevision.
+  await pool.query("UPDATE tasks SET acceptance_criteria = 'Updated strict AC' WHERE id = $1", [taskA.id]);
+  const rCtx2 = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.notEqual(rCtx2, rCtx1);
+
+  const revNode = await createNode({ userId: ownerId, projectId: project.id, parentId: rootNode.id, nodeType: "file", name: "review-target.ts" });
+  const rCtx3 = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.notEqual(rCtx3, rCtx2);
+  await linkTaskToNode(ownerId, taskA.id, revNode.id, "target");
+  const rCtx4 = await readReviewContextRevision(ownerId, project.id, taskA.id);
+  assert.notEqual(rCtx4, rCtx3);
+
+  // 9. Supported deletion cascade cleans checkpoints and evidence cleanly.
   const cascadeProject = await createProject(ownerId, "Cascade Project");
   const cascadeTask = await createTask(ownerId, "Cascade Task", cascadeProject.id);
   const cascadeRev = await checkpoint(cascadeProject.id);

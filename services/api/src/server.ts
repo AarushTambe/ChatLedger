@@ -8,6 +8,7 @@ import { ProjectContextTooLarge, readProjectContext, requireLocalToken } from ".
 import { readTaskContext } from "./task-context";
 import { parseReconciliationQuery, readRepositoryReconciliation } from "./repository-reconciliation";
 import { readProjectGraph } from "./project-graph";
+import { parseProjectSearchQuery, searchProjectKnowledge } from "./project-search";
 import { observationRouter } from "./repository-observations-router";
 import { taskRepositoryLinksRouter } from "./task-repository-links-router";
 import { taskRunEvidenceRouter } from "./task-run-evidence-router";
@@ -15,6 +16,7 @@ import { projectsRouter } from "./projects-router";
 import { nodesRouter } from "./nodes-router";
 import { tasksRouter } from "./tasks-router";
 import { decisionsRouter } from "./decisions-router";
+import { conversationsRouter } from "./conversations-router";
 import { activityRouter } from "./activity-router";
 import { controlRouter } from "./control-router";
 import { controlAssetsRouter } from "./control-assets";
@@ -54,23 +56,30 @@ app.get("/framer/v1/capabilities", (req, res) => {
     service: "chatledger-api",
     baseUrl: `http://127.0.0.1:${req.socket.localPort}/framer/v1`,
     revisionAlgorithm: "full-v2",
+    reviewContextAlgorithm: "review-context:v2",
     features: {
       projects: true,
       hierarchy: true,
       tasks: true,
       decisions: true,
+      decisionLifecycle: true,
+      conversations: true,
       repositoryObservations: true,
       taskRepositoryLinks: true,
       reconciliation: true,
       boundedContext: true,
       graphCheckpoints: true,
       runEvidence: true,
+      reviewContextFreshness: true,
+      search: true,
       activity: true,
       controlUi: true,
     },
     limits: {
       projectContextBytes: 16384,
       taskContextBytes: 16384,
+      searchBytes: 16384,
+      searchLimitMax: 25,
       graphBytes: 131072,
       graphNodes: 80,
       graphTasks: 40,
@@ -80,7 +89,7 @@ app.get("/framer/v1/capabilities", (req, res) => {
       activityLimitMax: 50,
       controlPageLimitMax: 50,
     },
-    deferred: ["ADR-011 run lineage (migration 010)", "ADR-012 Option B generation counter"],
+    deferred: ["ADR-011 run lineage (migration 013)", "ADR-012 Option B generation counter"],
   });
 });
 app.use("/framer/v1/control", controlRouter);
@@ -90,12 +99,13 @@ app.use("/framer/v1/projects", projectsRouter);
 app.use("/framer/v1/projects/:id", nodesRouter);
 app.use("/framer/v1/projects/:id/tasks", tasksRouter);
 app.use("/framer/v1/projects/:id/decisions", decisionsRouter);
+app.use("/framer/v1/projects/:id/conversations", conversationsRouter);
 app.use("/framer/v1/projects/:id", activityRouter);
 app.use("/framer/v1/projects/:id/repositories/:repositoryId/observations", observationRouter);
 app.use("/framer/v1/projects/:id/repositories/:repositoryId/task-links", taskRepositoryLinksRouter);
 app.use("/framer/v1/projects/:id/tasks/:taskId/run-evidence", taskRunEvidenceRouter);
-// Secure mode covers the legacy routes too, so they cannot bypass caller authentication.
-app.use("/api", (req, res, next) => {
+// Secure mode covers the legacy routes too, with strict loopback host binding.
+app.use("/api", requireDirectLoopback, (req, res, next) => {
   if (process.env.CHATLEDGER_LOCAL_TOKEN !== undefined) requireLocalToken(req, res, next);
   else next();
 });
@@ -266,6 +276,28 @@ app.get("/framer/v1/projects/:id/repositories/:repositoryId/reconciliation", asy
     res.json(report);
   } catch {
     res.status(503).json({ error: "Repository reconciliation unavailable." });
+  }
+});
+
+app.get("/framer/v1/projects/:id/search", async (req, res) => {
+  const projectId = uuidParam(req.params.id);
+  const queryStart = req.originalUrl.indexOf("?");
+  const params = new URLSearchParams(queryStart === -1 ? "" : req.originalUrl.slice(queryStart + 1));
+  const options = parseProjectSearchQuery(params);
+  if (!projectId || !options) {
+    res.status(400).json({ error: "Valid project UUID, non-empty search q (<=200 chars), and valid filters are required." });
+    return;
+  }
+  try {
+    const ownerId = await findLocalOwnerId();
+    const results = ownerId && await searchProjectKnowledge(ownerId, projectId, options);
+    if (!results) {
+      res.status(404).json({ error: "Project not found." });
+      return;
+    }
+    res.json(results);
+  } catch {
+    res.status(503).json({ error: "Project knowledge search unavailable." });
   }
 });
 
@@ -441,12 +473,13 @@ app.post("/api/tasks", async (req, res) => {
     if (
       projectId !== undefined &&
       projectId !== null &&
-      typeof projectId !== "string"
+      !uuidParam(projectId)
     ) {
-      res.status(400).json({ error: "projectId must be a string or null." });
+      res.status(400).json({ error: "projectId must be a valid UUID or null." });
       return;
     }
 
+    const resolvedProjectId = projectId ? uuidParam(projectId)! : null;
     const selectedPriority = priority ?? "medium";
 
     if (
@@ -458,11 +491,18 @@ app.post("/api/tasks", async (req, res) => {
     }
 
     const ownerId = await getLocalOwnerId();
+    if (resolvedProjectId) {
+      const ownerProjects = await listProjects(ownerId);
+      if (!ownerProjects.some((p) => p.id === resolvedProjectId)) {
+        res.status(404).json({ error: "Project not found." });
+        return;
+      }
+    }
 
     const task = await createTask(
       ownerId,
       title,
-      projectId ?? null,
+      resolvedProjectId,
       description ?? null,
       selectedPriority as TaskPriority,
     );
@@ -476,6 +516,11 @@ app.post("/api/tasks", async (req, res) => {
 
 app.patch("/api/tasks/:id/status", async (req, res) => {
   try {
+    const taskId = uuidParam(req.params.id);
+    if (!taskId) {
+      res.status(400).json({ error: "Valid task UUID is required." });
+      return;
+    }
     const { expectedVersion, status } = req.body ?? {};
 
     if (
@@ -500,7 +545,7 @@ app.patch("/api/tasks/:id/status", async (req, res) => {
 
     const task = await updateTaskStatus(
       ownerId,
-      req.params.id,
+      taskId,
       expectedVersion,
       status as TaskStatus,
     );
