@@ -113,6 +113,7 @@ async function verify() {
     run(node, ["--import", "tsx", "--test", "tests/framer-consumer-smoke.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-mcp-unit.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-mcp-e2e.ts"]);
+    run(node, ["--import", "tsx", "--test", "tests/test-web-proxy.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-live-context.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-frontend-qualification.ts"]);
     run(node, ["--import", "tsx", "--test", "tests/test-product-maturity.ts"]);
