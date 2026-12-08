@@ -514,7 +514,10 @@ export function renderBriefing(context: any) {
   const tasks = context.tasks.filter((t: any) => t.status !== "Done" && t.status !== "Cancelled");
   if (tasks.length) lines.push("Tasks: " + tasks.map((t: any) => `[${t.status}] ${t.title}`).join("; "));
   // Notes before decisions: they hold the next steps, which the cap must never cut first.
-  for (const c of context.recent_chats) for (const n of c.notes) lines.push(`Note (${c.updatedAt.slice(0, 10)}): ${n}`);
+  // Notes an agent chose to save come before automatic hook checkpoints, which every session now adds.
+  const notes = context.recent_chats.flatMap((c: any) => c.notes.map((n: string) => `Note (${c.updatedAt.slice(0, 10)}): ${n}`));
+  const auto = (line: string) => /^Note \(\S+\): Checkpoint (before compaction|at session end)\./.test(line);
+  lines.push(...notes.filter((l: string) => !auto(l)), ...notes.filter(auto));
   for (const d of context.decisions.filter((d: any) => d.status !== "superseded")) lines.push(`Decision [${d.status}]: ${d.title}${d.rationale ? ` (why: ${clip(d.rationale, 150)})` : ""}`);
   if (lines.length === 1) return ""; // an empty project is not worth a briefing
   let out = "";

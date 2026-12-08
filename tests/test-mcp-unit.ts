@@ -295,6 +295,7 @@ test("the start-up briefing goes into the instructions, capped, with a fallback"
   writeFileSync(path.join(home, "b.ts"), "x\ny\n");
   const noteBody = "Next: wire the loader.\nrefs: b.ts#L1-2@00000000";
   let filler = 0;
+  let checkpoints = 0;
   const route: Route = (u, init) => {
     if (u.pathname.endsWith("/folder-project")) return json(200, { project: { id: P } });
     if (u.pathname.endsWith(`/projects/${P}/context`)) {
@@ -307,7 +308,10 @@ test("the start-up briefing goes into the instructions, capped, with a fallback"
       { id: randomUUID(), title: "Use pg", status: "accepted", rationale: "One store." },
       { id: randomUUID(), title: "Use sqlite", status: "superseded", rationale: "Replaced." },
     ] });
-    if (u.pathname.endsWith("/conversations/notes")) return json(200, { items: [{ body: noteBody }, ...Array(filler).fill({ body: "n".repeat(390) })] });
+    if (u.pathname.endsWith("/conversations/notes")) return json(200, { items: [
+      ...Array(checkpoints).fill({ body: "Checkpoint at session end. Recent asks: " + "c".repeat(380) }),
+      { body: noteBody }, ...Array(filler).fill({ body: "n".repeat(390) }),
+    ] });
     if (u.pathname.endsWith(`/projects/${P}/conversations`) && (init.method ?? "GET") === "GET") {
       return json(200, { items: [1, 2, 3].map(() => ({ id: randomUUID(), title: "chat", updatedAt: "2026-12-08T00:00:00Z" })) });
     }
@@ -329,6 +333,13 @@ test("the start-up briefing goes into the instructions, capped, with a fallback"
   assert.match(full, /Next: wire the loader\./);
   assert.doesNotMatch(full, /Decision/);
   assert.match(full, /More: call project_context/);
+  // Hook checkpoints (newest first from the API) never push an agent's own note out.
+  filler = 0;
+  checkpoints = 3;
+  const crowded = (await startupBriefing(cfg, undefined, home))!;
+  assert.match(crowded, /Next: wire the loader\./);
+  assert.ok(crowded.indexOf("Next: wire") < crowded.indexOf("Checkpoint at session end"), crowded);
+  checkpoints = 0;
   const text = instructionsFor(briefing);
   assert.match(text, /skip project_context/);
   assert.ok(text.endsWith(briefing));
