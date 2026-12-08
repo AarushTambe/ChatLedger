@@ -401,6 +401,7 @@ CHATLEDGER_LOCAL_TOKEN=${token}
       return;
     }
     const dir = mkdtempSync(path.join(tmpdir(), "chatledger-mcp-claude-"));
+    const NAME = "chatledger-e2e";
     // No token: the server still completes the MCP handshake, and CHATLEDGER_HOME=dir keeps it away from any real .env.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DATABASE_URL|PG|CHATLEDGER_)/i.test(k)));
     // Async so the test's event loop keeps serving the MCP children while claude runs.
@@ -417,19 +418,22 @@ CHATLEDGER_LOCAL_TOKEN=${token}
     mkdirSync(path.join(dir, ".claude"));
     writeFileSync(path.join(dir, ".claude", "settings.local.json"), JSON.stringify({ enableAllProjectMcpServers: true }));
     try {
-      const add = await run(quoteArgs(claudeAddArgs("project", launchCommand(repo, { CHATLEDGER_HOME: dir, CHATLEDGER_ORIGIN: origin }))));
+      // A unique name, so a real user-scope "chatledger" registration cannot shadow this one in the list.
+      const addArgs = claudeAddArgs("project", launchCommand(repo, { CHATLEDGER_HOME: dir, CHATLEDGER_ORIGIN: origin }));
+      addArgs[addArgs.indexOf("chatledger")] = NAME;
+      const add = await run(quoteArgs(addArgs));
       assert.equal(add.status, 0, add.stderr);
       const list = await run(["mcp", "list"]);
       transcript.push(list.stdout, list.stderr);
-      const line = list.stdout.split(/\r?\n/).find((l) => l.startsWith("chatledger"));
-      assert.ok(line, `chatledger missing from claude mcp list:\n${list.stdout}`);
+      const line = list.stdout.split(/\r?\n/).find((l) => l.startsWith(`${NAME}:`));
+      assert.ok(line, `${NAME} missing from claude mcp list:\n${list.stdout}`);
       if (/pending approval/i.test(line)) {
         st.skip("claude requires interactive approval for project-scoped servers in this setup");
         return;
       }
       assert.match(line, /Connected/i, line);
     } finally {
-      await run(["mcp", "remove", "chatledger", "--scope", "project"]);
+      await run(["mcp", "remove", NAME, "--scope", "project"]);
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
   });
