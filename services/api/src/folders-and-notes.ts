@@ -83,16 +83,20 @@ export async function addConversationNote(ownerId: string, projectId: string, co
 }
 
 export async function listConversationNotes(
-  ownerId: string, projectId: string, options: { conversationId?: string; limit: number; offset: number },
+  ownerId: string, projectId: string, options: { conversationId?: string; q?: string; limit: number; offset: number },
 ) {
   const exists = await pool.query("SELECT 1 FROM projects WHERE user_id = $1 AND id = $2", [ownerId, projectId]);
   if (exists.rowCount === 0) return undefined;
   const { rows } = await pool.query<NoteRow>(
     `SELECT id, conversation_id, body, created_at FROM conversation_notes
       WHERE user_id = $1 AND project_id = $2 AND ($3::uuid IS NULL OR conversation_id = $3)
+        AND ($6::text IS NULL
+          OR to_tsvector('english', body) @@ websearch_to_tsquery('english', $6)
+          OR body ILIKE $7 ESCAPE '\\')
       ORDER BY created_at DESC, id ASC
       LIMIT $4 OFFSET $5`,
-    [ownerId, projectId, options.conversationId ?? null, options.limit + 1, options.offset],
+    [ownerId, projectId, options.conversationId ?? null, options.limit + 1, options.offset, options.q ?? null,
+     options.q === undefined ? null : `%${options.q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`],
   );
   const hasMore = rows.length > options.limit;
   const items = rows.slice(0, options.limit).map(formatNote);
@@ -160,22 +164,23 @@ export const conversationNotesRouter = express.Router({ mergeParams: true });
 conversationNotesRouter.get("/notes", async (req, res) => {
   const projectId = evidenceUuid((req.params as Record<string, string>).id);
   const params = queryParams(req.originalUrl);
-  if (!projectId || [...params.keys()].some((k) => !["conversationId", "limit", "offset"].includes(k))) {
-    res.status(400).json({ error: "A project UUID and only conversationId, limit and offset parameters are allowed." });
+  if (!projectId || [...params.keys()].some((k) => !["conversationId", "q", "limit", "offset"].includes(k))) {
+    res.status(400).json({ error: "A project UUID and only conversationId, q, limit and offset parameters are allowed." });
     return;
   }
   const rawConversation = params.get("conversationId");
   const conversationId = rawConversation === null ? undefined : evidenceUuid(rawConversation);
   const limit = params.get("limit") === null ? 25 : Number(params.get("limit"));
   const offset = params.get("offset") === null ? 0 : Number(params.get("offset"));
-  if ((rawConversation !== null && !conversationId) ||
+  const q = params.get("q")?.trim();
+  if ((rawConversation !== null && !conversationId) || (params.get("q") !== null && (!q || [...q].length > 200)) ||
       !Number.isInteger(limit) || limit < 1 || limit > 50 || !Number.isInteger(offset) || offset < 0) {
     res.status(400).json({ error: "Invalid conversationId or pagination parameters." });
     return;
   }
   try {
     const ownerId = await findLocalOwnerId();
-    const result = ownerId && await listConversationNotes(ownerId, projectId, { conversationId, limit, offset });
+    const result = ownerId && await listConversationNotes(ownerId, projectId, { conversationId, q, limit, offset });
     if (!result) res.status(404).json({ error: "Project not found." });
     else res.json(result);
   } catch {

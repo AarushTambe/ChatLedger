@@ -14,7 +14,8 @@
     "export:context": "tsx services/api/src/export-context-snapshot.ts",
     "typecheck": "tsc -p tsconfig.json",
     "mcp": "tsx services/mcp/src/server.ts",
-    "mcp:setup": "tsx services/mcp/src/setup.ts"
+    "mcp:setup": "tsx services/mcp/src/setup.ts",
+    "bench:memory": "tsx tests/bench/memory-bench.ts"
   },
   "engines": {
     "node": ">=22 <25"

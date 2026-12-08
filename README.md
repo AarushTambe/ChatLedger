@@ -68,6 +68,16 @@ ChatLedger stores only what agents (or you) record. It keeps memory at two level
 
 At the start of a session the agent reads `project_context`: the folder's tasks and decisions plus its recent chats, each with its latest notes and the tasks and decisions it touched. The next chat in the folder starts from that briefing instead of re-reading the code. It is a summary, not a copy of the codebase: an agent still opens files when it needs exact code.
 
+**Briefing at start-up.** When the server starts in a linked folder, it puts a short briefing (at most 1,500 characters: open tasks, decisions, recent notes) into its MCP instructions. The agent starts with it already in context, with no `project_context` call and no tool lookup. In an unlinked folder, or if the API is down, the server sends the plain instructions instead, so registering it globally costs little in folders that don't use it.
+
+**References, not copies.** `save_chat_note` takes `refs` such as `src/a.ts#L10-24`. ChatLedger stores the path, the line range and a hash of those lines, never the code. In later sessions the briefing lists each ref. A ref is marked `stale` when its lines have changed and `gone` when the file or range no longer exists, so the agent reads that exact range instead of searching, and knows when to re-check a note.
+
+**Memory across compaction (Claude Code hooks).** Long sessions get compacted, and the summary can drop decisions and file locations. `npm run mcp:setup` also prints three hooks for `~/.claude/settings.json`; none costs model tokens:
+- `PreCompact` and `SessionEnd` save a checkpoint note from the transcript: your last asks, the agent's last conclusion, the files changed, and ranged reads as refs. So every session leaves a record, even if the agent never called `save_chat_note`.
+- `SessionStart` (after compact, clear or resume) puts the current briefing, including that checkpoint, back into context.
+
+Mid-session, `search` also finds earlier notes by keyword, so the agent can look up what a past chat learned instead of re-exploring the code.
+
 Folder paths are compared exactly (lower-cased on Windows). Opening the same repository from a different path, such as a second clone, counts as a different folder until you `link_folder` it. A project has one folder; linking a new one replaces the old.
 
 ### Tools
