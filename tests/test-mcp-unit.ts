@@ -5,7 +5,8 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig, type Config } from "../services/mcp/src/client";
-import { createMcpServer, fit, idempotencyKey, normalizeFolder } from "../services/mcp/src/server";
+import { checkpointFrom } from "../services/mcp/src/hook";
+import { createMcpServer, fit, idempotencyKey, instructionsFor, normalizeFolder, renderNote, startupBriefing } from "../services/mcp/src/server";
 
 const TOKEN = randomBytes(32).toString("base64url");
 const FAKE_DB_URL = "postgresql://fixture:" + randomBytes(16).toString("hex") + "@127.0.0.1:1/postgres";
@@ -265,6 +266,105 @@ test("pinned servers refuse project_id", async () => {
   assert.ok(result.isError);
   assert.match(result.text, /pinned to project/);
   assert.equal(calls.length, 0);
+});
+
+test("notes store refs as hashed line ranges, flagged when the code changes", async () => {
+  writeFileSync(path.join(home, "a.ts"), "one\ntwo\nthree\nfour\n");
+  mockFetch(unrouted);
+  const saved = await call("save_chat_note", { project_id: P, note: "Parser lives here.", refs: "a.ts#L2-3" });
+  assert.ok(!saved.isError, saved.text);
+  const posted = calls.find((c) => c.url.pathname.endsWith("/notes"))!;
+  const body = JSON.parse(String(posted.init.body)).body as string;
+  assert.match(body, /^Parser lives here\.\nrefs: a\.ts#L2-3@[0-9a-f]{8}$/);
+
+  for (const [refs, problem] of [["../x.ts#L1-2", /outside the working folder/], ["a.ts#L3-9", /does not exist/], ["a.ts", /must look like/], ["a.ts#L5-2", /must look like/]] as const) {
+    const bad = await call("save_chat_note", { project_id: P, note: "n", refs });
+    assert.ok(bad.isError);
+    assert.match(bad.text, problem);
+  }
+
+  assert.equal(await renderNote(body, home), "Parser lives here. [refs: a.ts#L2-3]");
+  writeFileSync(path.join(home, "a.ts"), "one\nTWO\nthree\nfour\n");
+  assert.equal(await renderNote(body, home), "Parser lives here. [refs: a.ts#L2-3 (stale: code changed, verify)]");
+  rmSync(path.join(home, "a.ts"));
+  assert.equal(await renderNote(body, home), "Parser lives here. [refs: a.ts#L2-3 (gone)]");
+  assert.equal(await renderNote("plain note", home), "plain note");
+});
+
+test("the start-up briefing goes into the instructions, capped, with a fallback", async () => {
+  writeFileSync(path.join(home, "b.ts"), "x\ny\n");
+  const noteBody = "Next: wire the loader.\nrefs: b.ts#L1-2@00000000";
+  let filler = 0;
+  const route: Route = (u, init) => {
+    if (u.pathname.endsWith("/folder-project")) return json(200, { project: { id: P } });
+    if (u.pathname.endsWith(`/projects/${P}/context`)) {
+      return json(200, { project: { id: P, name: "Demo" }, tasks: { items: [
+        { id: T, title: "Wire loader", status: "In Progress", version: 2 },
+        { id: randomUUID(), title: "Old work", status: "Done", version: 3 },
+      ] } });
+    }
+    if (u.pathname.endsWith("/decisions")) return json(200, { items: [
+      { id: randomUUID(), title: "Use pg", status: "accepted", rationale: "One store." },
+      { id: randomUUID(), title: "Use sqlite", status: "superseded", rationale: "Replaced." },
+    ] });
+    if (u.pathname.endsWith("/conversations/notes")) return json(200, { items: [{ body: noteBody }, ...Array(filler).fill({ body: "n".repeat(390) })] });
+    if (u.pathname.endsWith(`/projects/${P}/conversations`) && (init.method ?? "GET") === "GET") {
+      return json(200, { items: [1, 2, 3].map(() => ({ id: randomUUID(), title: "chat", updatedAt: "2026-12-08T00:00:00Z" })) });
+    }
+    return unrouted();
+  };
+  mockFetch(route);
+  const briefing = await startupBriefing(cfg, undefined, home);
+  assert.ok(briefing);
+  assert.match(briefing, /\[In Progress\] Wire loader/);
+  assert.doesNotMatch(briefing, /Old work/);
+  assert.match(briefing, /Decision \[accepted\]: Use pg \(why: One store\.\)/);
+  assert.doesNotMatch(briefing, /Use sqlite/, "superseded decisions stay out of the briefing");
+  assert.match(briefing, /Next: wire the loader\. \[refs: b\.ts#L1-2 \(stale: code changed, verify\)\]/);
+  assert.doesNotMatch(briefing, /More:/);
+  // Over the cap, decisions are cut before notes: notes hold the next steps.
+  filler = 3;
+  const full = (await startupBriefing(cfg, undefined, home))!;
+  assert.ok(full.length <= 3000, String(full.length));
+  assert.match(full, /Next: wire the loader\./);
+  assert.doesNotMatch(full, /Decision/);
+  assert.match(full, /More: call project_context/);
+  const text = instructionsFor(briefing);
+  assert.match(text, /skip project_context/);
+  assert.ok(text.endsWith(briefing));
+
+  mockFetch((u) => u.pathname.endsWith("/folder-project") ? json(404, { error: "No project is linked to this folder." }) : unrouted());
+  assert.equal(await startupBriefing(cfg, undefined, home), undefined);
+  assert.match(instructionsFor(undefined), /call project_context/);
+  rmSync(path.join(home, "b.ts"));
+});
+
+test("the PreCompact checkpoint keeps recent asks, changed files and ranged reads as refs", async () => {
+  writeFileSync(path.join(home, "c.ts"), "1\n2\n3\n4\n5\n");
+  const at = (file: string) => path.join(home, file);
+  const entries = [
+    { type: "user", message: { content: "First ask about the loader" } },
+    { type: "user", message: { content: [{ type: "tool_result", content: "file dump" }] } },
+    { type: "assistant", message: { content: [{ type: "text", text: "Early thought." }] } },
+    { type: "assistant", message: { content: [
+      { type: "text", text: "The loader is\nsafe to split." },
+      { type: "tool_use", name: "Read", input: { file_path: at("c.ts"), offset: 2, limit: 3 } },
+      { type: "tool_use", name: "Read", input: { file_path: at("c.ts") } }, // whole file: not a ref
+      { type: "tool_use", name: "Read", input: { file_path: at("c.ts"), offset: 4, limit: 10 } }, // past the end: dropped
+      { type: "tool_use", name: "Read", input: { file_path: path.join(tmpdir(), "elsewhere.ts"), offset: 1, limit: 2 } },
+      { type: "tool_use", name: "Edit", input: { file_path: at("c.ts"), old_string: "2", new_string: "two" } },
+    ] } },
+    { type: "user", message: { content: "<command-name>/compact</command-name>" } },
+    { type: "user", isMeta: true, message: { content: "meta" } },
+    { type: "user", message: { content: [{ type: "text", text: "Second ask:\n  fix it" }] } },
+  ];
+  const transcript = entries.map((e) => JSON.stringify(e)).join("\n") + "\nnot json\n";
+  const { note, refs } = await checkpointFrom(transcript, normalizeFolder(home));
+  assert.equal(note, 'Checkpoint before compaction. Recent asks: "First ask about the loader" then "Second ask: fix it". Last conclusion: "The loader is safe to split.". Files changed: c.ts.');
+  assert.equal(refs, "c.ts#L2-4");
+  const empty = await checkpointFrom("", normalizeFolder(home));
+  assert.deepEqual(empty, { note: "Checkpoint before compaction. Recent asks: none. Files changed: none.", refs: "" });
+  rmSync(path.join(home, "c.ts"));
 });
 
 test("no secret appears in any result, stdout or stderr", () => {

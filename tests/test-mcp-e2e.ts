@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -94,7 +94,7 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
     const client = new Client({ name: "chatledger-e2e", version: "1.0.0" }, opts.root ? { capabilities: { roots: {} } } : {});
     if (opts.root) client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots: [{ uri: pathToFileURL(opts.root!).href }] }));
     await client.connect(transport);
-    assert.match(client.getInstructions() ?? "", /call project_context/);
+    assert.match(client.getInstructions() ?? "", /project_context/);
     clients.push(client);
     client.onclose = () => transcript.push(`[client for ${extraArgs.join(" ") || "default"} closed]`);
     return client;
@@ -279,17 +279,72 @@ test("ChatLedger MCP server end to end over stdio against disposable PostgreSQL"
 
     // A second session in the same folder is a new chat in the same project, briefed by the first.
     const second = await connect([], defaultEnv, { cwd: folder });
+    // The start-up briefing arrives with the handshake, so the agent needs no project_context call.
+    const instructions = second.getInstructions() ?? "";
+    assert.match(instructions, /Briefing for project "Folder project"/);
+    assert.match(instructions, /\[Open\] Folder task/);
+    assert.match(instructions, /Learned how the loader works\./);
+    assert.match(first.getInstructions() ?? "", /call project_context/, "an unlinked folder gets the plain instructions");
     const briefing = (await call(second, "project_context")).json();
     assert.equal(briefing.project.id, created.id);
     const earlier = briefing.recent_chats.find((c: { id: string }) => c.id === firstNote.chat_id);
     assert.deepEqual(earlier.notes, ["Learned how the loader works."]);
     assert.deepEqual(earlier.taskIds, [task.id]);
     assert.deepEqual(earlier.decisionIds, [decision.id]);
+    // Earlier chats' notes are searchable mid-session.
+    const found = (await call(second, "search", { query: "loader" })).json();
+    assert.ok(found.notes?.some((n: string) => n.includes("Learned how the loader works.")), JSON.stringify(found));
+
+    // Hooks: PreCompact checkpoints into the Claude session's chat with no model call; SessionStart re-briefs with it.
+    const runHook = (payload: Record<string, unknown>) => new Promise<{ status: number | null; stdout: string }>((resolve) => {
+      const launch = launchCommand(repo);
+      const child = spawn(process.execPath, [launch.args[0], launch.args[1], path.join(repo, "services/mcp/src/hook.ts")],
+        { cwd: folder, env: { ...getDefaultEnvironment(), ...defaultEnv }, windowsHide: true });
+      let stdout = "";
+      child.stdout.on("data", (c) => (stdout += c));
+      child.on("close", (status) => resolve({ status, stdout }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+    writeFileSync(path.join(folder, "loader.ts"), "a\nb\nc\n");
+    const transcript = path.join(folder, "transcript.jsonl");
+    writeFileSync(transcript, [
+      { type: "user", timestamp: "2026-12-08T09:00:00.000Z", message: { content: "Refactor the loader" } },
+      { type: "assistant", message: { content: [
+        { type: "tool_use", name: "Read", input: { file_path: path.join(folder, "loader.ts"), offset: 1, limit: 2 } },
+        { type: "tool_use", name: "Edit", input: { file_path: path.join(folder, "loader.ts") } },
+      ] } },
+    ].map((e) => JSON.stringify(e)).join("\n"));
+    const session = randomUUID();
+    const pre = { session_id: session, transcript_path: transcript, cwd: folder, hook_event_name: "PreCompact" };
+    for (let i = 0; i < 2; i++) assert.deepEqual(await runHook(pre), { status: 0, stdout: "" });
+    const checkpoints = (await pool.query("SELECT body FROM conversation_notes WHERE body LIKE 'Checkpoint before compaction%'")).rows;
+    assert.equal(checkpoints.length, 1, "a repeated checkpoint of the same session is not duplicated");
+    assert.match(checkpoints[0].body, /"Refactor the loader".+Files changed: loader\.ts\.\nrefs: loader\.ts#L1-2@[0-9a-f]{8}$/s);
+    const start = await runHook({ session_id: session, cwd: folder, hook_event_name: "SessionStart", source: "compact" });
+    assert.equal(start.status, 0);
+    const context = JSON.parse(start.stdout).hookSpecificOutput;
+    assert.equal(context.hookEventName, "SessionStart");
+    assert.match(context.additionalContext, /Checkpoint before compaction\..+\[refs: loader\.ts#L1-2\]/);
+    // SessionEnd checkpoints too, so a session that never compacts still leaves a record; an empty one does not.
+    assert.deepEqual(await runHook({ ...pre, hook_event_name: "SessionEnd", reason: "exit" }), { status: 0, stdout: "" });
+    const ended = (await pool.query("SELECT body FROM conversation_notes WHERE body LIKE 'Checkpoint at session end%'")).rows;
+    assert.equal(ended.length, 1);
+    assert.match(ended[0].body, /"Refactor the loader".+Files changed: loader\.ts\./s);
+    const empty = path.join(folder, "empty.jsonl");
+    writeFileSync(empty, "");
+    await runHook({ session_id: randomUUID(), transcript_path: empty, cwd: folder, hook_event_name: "SessionEnd" });
+    assert.equal((await pool.query("SELECT 1 FROM conversation_notes WHERE body LIKE 'Checkpoint at session end%'")).rowCount, 1,
+      "an empty session saves no checkpoint");
+    const unlinkedDir = mkdtempSync(path.join(tmpdir(), "chatledger-mcp-e2e-unlinked-"));
+    assert.deepEqual(await runHook({ session_id: session, cwd: unlinkedDir, hook_event_name: "SessionStart" }), { status: 0, stdout: "" },
+      "an unlinked folder gets no output");
+    rmSync(unlinkedDir, { recursive: true, force: true });
+
     const secondNote = (await call(second, "save_chat_note", { note: "Second chat picks up from the first." })).json();
     assert.notEqual(secondNote.chat_id, firstNote.chat_id);
     // The same note text in another chat is its own record, not a replay.
     assert.ok(!(await call(second, "save_chat_note", { note: "Learned how the loader works." })).isError);
-    assert.equal((await call(second, "list_chats")).json().items.length, 2);
+    assert.equal((await call(second, "list_chats")).json().items.length, 3, "two agent chats and the hook's session chat");
     const history = (await call(second, "chat_context", { chat_id: firstNote.chat_id })).json();
     assert.deepEqual(history.items.map((n: { note: string }) => n.note), ["Learned how the loader works."]);
 
